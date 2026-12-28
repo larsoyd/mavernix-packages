@@ -1,0 +1,1141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Sun, 27 Dec 2026 03:23:56 +0100
+Subject: [PATCH] Draw the tabs as a low strip in the title bar's shades
+
+---
+ autotests/CMakeLists.txt                |   2 +-
+ autotests/applicationtest.cpp           | 139 ++++++++++++++++++
+ data/org.kde.kwi.desktop.in             |   1 +
+ src/CMakeLists.txt                      |   4 +
+ src/declarative/Main.qml                | 186 +++++++++++++-----------
+ src/declarative/TabStripButton.qml      |  42 ++++++
+ src/declarative/TabStripCloseButton.qml |  47 ++++++
+ src/declarative/TabStripColors.qml      |  30 ++++
+ src/declarative/TabStripFrame.qml       | 106 ++++++++++++++
+ src/declarative/TerminalTabButton.qml   | 174 ++++++++++++----------
+ src/declarative/TerminalTabs.qml        |  81 +++--------
+ 11 files changed, 580 insertions(+), 232 deletions(-)
+ create mode 100644 src/declarative/TabStripButton.qml
+ create mode 100644 src/declarative/TabStripCloseButton.qml
+ create mode 100644 src/declarative/TabStripColors.qml
+ create mode 100644 src/declarative/TabStripFrame.qml
+
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index bad15d5..3d016d5 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -28,7 +28,7 @@ if(BUILD_APP)
+     target_link_libraries(applicationtest PRIVATE Qt6::Test kwi-ui Qt6::Widgets KirigamiApp)
+     target_compile_definitions(applicationtest PRIVATE QT_FORCE_ASSERTS)
+     ecm_mark_as_test(applicationtest)
+-    foreach(workflow IN ITEMS keyboardTabsAndSearch keyboardPanes closePaneButton detachPreservesSession pastePreview)
++    foreach(workflow IN ITEMS keyboardTabsAndSearch keyboardPanes closePaneButton detachPreservesSession tabStrip pastePreview)
+         add_test(NAME application-${workflow}
+             COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- $<TARGET_FILE:applicationtest> ${workflow})
+         set_tests_properties(application-${workflow} PROPERTIES
+diff --git a/autotests/applicationtest.cpp b/autotests/applicationtest.cpp
+index c499556..9b70dd1 100644
+--- a/autotests/applicationtest.cpp
++++ b/autotests/applicationtest.cpp
+@@ -17,14 +17,18 @@
+ #include <KirigamiAppDefaults>
+ #include <QApplication>
+ #include <QByteArrayView>
++#include <QColor>
+ #include <QDir>
+ #include <QFile>
+ #include <QGuiApplication>
++#include <QImage>
+ #include <QObject>
+ #include <QPointF>
+ #include <QPointer>
++#include <QQmlProperty>
+ #include <QQuickItem>
+ #include <QQuickWindow>
++#include <QSet>
+ #include <QString>
+ #include <QStringList>
+ #include <QStringLiteral>
+@@ -43,6 +47,23 @@ void typeText(QWindow *window, QByteArrayView text)
+     }
+ }
+ 
++QQuickItem *findItem(QQuickItem *parent, const QString &name)
++{
++    if (parent->objectName() == name) {
++        return parent;
++    }
++
++    const auto children = parent->childItems();
++
++    for (auto *child : children) {
++        if (auto *found = findItem(child, name)) {
++            return found;
++        }
++    }
++
++    return nullptr;
++}
++
+ class ApplicationFixture
+ {
+ public:
+@@ -83,6 +104,7 @@ private Q_SLOTS:
+     void closePaneButton_data();
+     void closePaneButton();
+     void detachPreservesSession();
++    void tabStrip();
+     void pastePreview_data();
+     void pastePreview();
+ };
+@@ -362,6 +384,123 @@ void ApplicationTest::detachPreservesSession()
+     QTRY_VERIFY(original.isNull());
+ }
+ 
++// The strip is one row of lines and shades below the title bar, and the selected tab opens towards it.
++void ApplicationTest::tabStrip()
++{
++    ApplicationFixture fixture;
++    QVERIFY(fixture.prepareShell());
++    QPointer<QQuickWindow> window{fixture.windows.launch(fixture.shell())};
++    QVERIFY(window);
++    QVERIFY(QTest::qWaitForWindowExposed(window));
++    window->requestActivate();
++    QVERIFY(QTest::qWaitForWindowActive(window));
++    auto *sessions = fixture.windows.sessions(window);
++    QVERIFY(sessions);
++    sessions->newTab();
++    sessions->newTab();
++    QTRY_COMPARE(sessions->count(), 3);
++    QTRY_COMPARE(sessions->currentIndex(), 2);
++
++    const auto item = [&](const char *name) {
++        return findItem(window->contentItem(), QString::fromLatin1(name));
++    };
++    QTRY_VERIFY(item("terminalTab0") && item("terminalTab2") && item("terminalTab2")->x() > item("terminalTab0")->x());
++    auto *strip = item("terminalToolBar");
++    auto *first = item("terminalTab0");
++    auto *selected = item("terminalTab2");
++    auto *close = item("closeTerminalTab0");
++    QVERIFY(strip && close);
++    QCOMPARE(window->effectiveDevicePixelRatio(), 1.0);
++    QCOMPARE(strip->height(), 23.0);
++    QCOMPARE(first->width(), selected->width());
++    QVERIFY(first->width() <= 252);
++
++    // clear of the title in the middle and of the close button
++    const int restingX{int(first->mapToScene({40, 0}).x())};
++    const int selectedX{int(selected->mapToScene({40, 0}).x())};
++    const int separatorX{int(first->mapToScene({first->width() - 1, 0}).x())};
++    const int top{int(strip->mapToScene({}).y())};
++    const auto gray = [&](int x, int row) {
++        return window->grabWindow().pixelColor(x, top + row).red();
++    };
++    const auto near = [](double value, double expected) {
++        return qAbs(value - expected) <= 2;
++    };
++    QTest::mouseMove(window, QPoint{window->width() / 2, window->height() / 2});
++    QTRY_VERIFY(window->isActive());
++    QTRY_COMPARE(close->opacity(), 0.0);
++    const double titleBar(QQmlProperty::read(strip, QStringLiteral("Kirigami.Theme.backgroundColor"), qmlContext(strip)).value<QColor>().red());
++    const double tab{titleBar * 0.84};
++    const double body{titleBar * 0.775};
++    const double line{body * 0.6};
++    const double highlight{body + (255 - body) * 0.15};
++    QVERIFY(titleBar > 128);
++
++    for (const int row : {1, 22}) {
++        QVERIFY2(near(gray(restingX, row), line), qPrintable(QStringLiteral("row %1 is %2").arg(row).arg(gray(restingX, row))));
++    }
++
++    for (const int row : {2, 10, 20}) {
++        QVERIFY2(near(gray(restingX, row), body), qPrintable(QStringLiteral("row %1 is %2").arg(row).arg(gray(restingX, row))));
++    }
++
++    QVERIFY(near(gray(restingX, 0), tab + (255 - tab) * 0.15));
++    QVERIFY(near(gray(restingX, 21), highlight));
++    QVERIFY(near(gray(separatorX, 1), line * 0.36));
++    QVERIFY(near(gray(separatorX, 10), body * 0.36));
++    QVERIFY(near(gray(selectedX, 20), body * 0.63));
++    QVERIFY(near(gray(selectedX, 21), highlight));
++    QVERIFY(near(gray(selectedX, 22), line));
++    // the outline alone parts it from the tab before
++    QVERIFY(near(gray(int(selected->mapToScene({}).x()) - 1, 21), highlight));
++
++    // the selected tab is the title bar's last shade from top to bottom, with a grain of a few levels
++    QImage picture;
++    const auto grain = [&] {
++        picture = window->grabWindow();
++        QSet<int> levels;
++
++        for (int x{selectedX}; x < selectedX + 20; ++x) {
++            levels.insert(picture.pixelColor(x, top + 10).red());
++        }
++
++        return levels.size();
++    };
++    QTRY_VERIFY(grain() >= 3);
++    int lightest{0};
++    int darkest{255};
++
++    for (int row{0}; row < 19; ++row) {
++        int sum{0};
++
++        for (int x{selectedX}; x < selectedX + 20; ++x) {
++            const int level{picture.pixelColor(x, top + row).red()};
++            sum += level;
++            lightest = qMax(lightest, level);
++            darkest = qMin(darkest, level);
++        }
++
++        QVERIFY2(near(sum / 20.0, tab), qPrintable(QStringLiteral("row %1 is %2, not %3").arg(row).arg(sum / 20.0).arg(tab)));
++    }
++
++    QVERIFY2(lightest - darkest <= 10, qPrintable(QStringLiteral("grain=%1").arg(lightest - darkest)));
++
++    QTest::mouseMove(window, first->mapToScene({40, 10}).toPoint());
++    QTRY_COMPARE(close->opacity(), 1.0);
++    QVERIFY(close->mapToItem(first, QPointF{close->width(), 0}).x() < 24);
++    QTRY_VERIFY(near(gray(restingX, 10), body * 0.92));
++    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, close->mapToScene({6, 6}).toPoint());
++    QTRY_COMPARE(sessions->count(), 2);
++
++    QVERIFY(!item("titleBarLine")->isVisible());
++    sessions->closeTab(0);
++    QTRY_COMPARE(sessions->count(), 1);
++    fixture.settings.setAutoHideTabBar(true);
++    QTRY_VERIFY(!strip->isVisible());
++    QVERIFY(item("titleBarLine")->isVisible());
++    QTRY_VERIFY(near(gray(restingX, 0), line));
++}
++
+ int main(int argc, char **argv)
+ {
+     QTemporaryDir directory{QDir{QDir::tempPath()}.canonicalPath() + QStringLiteral("/applicationtest-XXXXXX")};
+diff --git a/data/org.kde.kwi.desktop.in b/data/org.kde.kwi.desktop.in
+index 5f07059..e35c40d 100644
+--- a/data/org.kde.kwi.desktop.in
++++ b/data/org.kde.kwi.desktop.in
+@@ -113,6 +113,7 @@ StartupNotify=true
+ StartupWMClass=@KWI_EXECUTABLE@
+ X-GNOME-UsesNotifications=true
+ X-KDE-AuthorizeAction=shell_access
++X-Mavernix-JoinedToolBar=tabs
+ X-KDE-Shortcuts=Ctrl+Alt+T
+ Actions=NewWindow;NewTab;
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8680950..ba570fd 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -63,6 +63,10 @@ if(BUILD_APP)
+         declarative/PaneActions.qml
+         declarative/SessionProgress.qml
+         declarative/TabCloseButton.qml
++        declarative/TabStripButton.qml
++        declarative/TabStripCloseButton.qml
++        declarative/TabStripColors.qml
++        declarative/TabStripFrame.qml
+         declarative/TerminalTabButton.qml
+         declarative/TerminalTabs.qml
+         declarative/+org.kde.desktop/TabCloseButton.qml
+diff --git a/src/declarative/Main.qml b/src/declarative/Main.qml
+index 6c2bbef..a77f06b 100644
+--- a/src/declarative/Main.qml
++++ b/src/declarative/Main.qml
+@@ -32,6 +32,10 @@ Kirigami.ApplicationWindow {
+ 
+     objectName: "mainWindow"
+ 
++    readonly property real dpr: typeof root.devicePixelRatio === "number" ? root.devicePixelRatio : Screen.devicePixelRatio
++    // the thinnest line that covers whole physical pixels
++    readonly property real line: Math.max(1, Math.floor(dpr)) / dpr
++
+     width: 1000
+     height: 650
+     minimumWidth: Math.max(480, workspace.minimumWidth)
+@@ -1031,74 +1035,104 @@ Kirigami.ApplicationWindow {
+ 
+                 objectName: "terminalToolBar"
+                 // Keep the shared edge with the terminal on whole physical pixels.
+-                height: Math.floor(implicitHeight * tabFrame.dpr) / tabFrame.dpr
++                height: Math.floor(implicitHeight * root.dpr) / root.dpr
+                 clip: true
+                 visible: root.tabBarVisible
+                 anchors.left: parent.left
+                 anchors.right: parent.right
+-                y: root.appSettings.tabBarPosition === AppSettings.Bottom ? Math.round((parent.height - height) * tabFrame.dpr) / tabFrame.dpr : 0
++                y: root.appSettings.tabBarPosition === AppSettings.Bottom ? Math.round((parent.height - height) * root.dpr) / root.dpr : 0
+                 position: root.appSettings.tabBarPosition === AppSettings.Bottom ? Controls.ToolBar.Footer : Controls.ToolBar.Header
+-                leftPadding: Kirigami.Units.smallSpacing / 2
+-                rightPadding: Kirigami.Units.smallSpacing / 2
+-                topPadding: position === Controls.ToolBar.Footer ? sessionTabs.outerPadding : 0
+-                bottomPadding: position === Controls.ToolBar.Header ? sessionTabs.outerPadding : 0
+-                Kirigami.Theme.colorSet: position === Controls.ToolBar.Header ? Kirigami.Theme.Header : Kirigami.Theme.Window
++                padding: 0
++                Kirigami.Theme.colorSet: Kirigami.Theme.Header
+                 Kirigami.Theme.inherit: false
+ 
+                 background: Rectangle {
+-                    color: Kirigami.Theme.backgroundColor
+-                }
++                    color: stripColors.strip
++
++                    TabStripColors {
++                        id: stripColors
++                    }
++
++                    // the title bar's last row, lit along the strip's edge
++                    Rectangle {
++                        width: parent.width
++                        height: root.line
++                        color: Qt.tint(stripColors.tab, stripColors.highlight)
++                    }
++
++                    Rectangle {
++                        y: root.line
++                        width: parent.width
++                        height: root.line
++                        color: stripColors.line
++                    }
+ 
+-                Item {
+-                    id: tabFrame
+-
+-                    objectName: "terminalTabFrame"
+-                    parent: terminalToolBar
+-                    anchors.left: parent.left
+-                    anchors.right: parent.right
+-                    y: terminalToolBar.position === Controls.ToolBar.Footer ? 0 : terminalToolBar.height - height
+-                    height: Math.max(1, Math.floor(dpr)) / dpr
+-                    Kirigami.Theme.colorSet: Kirigami.Theme.Window
+-                    Kirigami.Theme.inherit: false
+-                    z: 1
+-
+-                    readonly property real dpr: typeof root.devicePixelRatio === "number" ? root.devicePixelRatio : Screen.devicePixelRatio
+-                    readonly property real tabOrigin: terminalToolBar.contentItem.x + sessionTabs.x
+-                    readonly property real gapStart: Math.max(0, Math.min(width, Math.round((tabOrigin + sessionTabs.selectedTabLeft) * dpr) / dpr))
+-                    readonly property real gapEnd: Math.max(gapStart, Math.min(width, Math.round((tabOrigin + sessionTabs.selectedTabRight) * dpr) / dpr))
+-
+-                    Kirigami.Separator {
+-                        width: tabFrame.gapStart
+-                        height: tabFrame.height
++                    Rectangle {
++                        y: parent.height - 2 * root.line
++                        width: parent.width
++                        height: root.line
++                        color: stripColors.highlight
+                     }
+ 
+-                    Kirigami.Separator {
+-                        x: tabFrame.gapEnd
+-                        width: tabFrame.width - x
+-                        height: tabFrame.height
++                    Rectangle {
++                        y: parent.height - root.line
++                        width: parent.width
++                        height: root.line
++                        color: stripColors.line
+                     }
+                 }
+ 
+                 contentItem: RowLayout {
+                     objectName: "terminalToolBarContents"
+-                    spacing: Kirigami.Units.smallSpacing / 2
++                    spacing: 0
++
++                    TerminalTabs {
++                        id: sessionTabs
++
++                        Layout.fillWidth: true
++                        Layout.minimumWidth: 0
++                        Layout.fillHeight: true
++                        enabled: root.terminalActionsEnabled
++                        sessions: root.sessionModel
++                        dragController: root.windowManager
++                        position: root.appSettings.tabBarPosition === AppSettings.Bottom ? Controls.TabBar.Footer : Controls.TabBar.Header
++                        colors: stripColors
++                        line: root.line
++                        showStatusIcons: root.appSettings.showTabStatusIcons
++
++                        onNewTabRequested: newTabAction.trigger()
++                        onActivated: index => {
++                            root.sessionModel.currentIndex = index;
++                            root.focusTerminal();
++                        }
+ 
+-                    Controls.ToolButton {
++                        onContextRequested: tab => {
++                            tabMenu.targetTab = tab;
++                            tabMenu.popup();
++                        }
++
++                        onRenameRequested: index => {
++                            root.sessionModel.currentIndex = index;
++                            root.showRename(root.sessionModel.currentTab);
++                        }
++                    }
++
++                    TabStripButton {
+                         action: newTabAction
++                        icon.name: "list-add"
++                        colors: stripColors
++                        Layout.fillHeight: true
+                         objectName: "newTabButton"
+ 
+                         // Terminal Alt keys are reserved for explicitly configured shortcuts.
+                         Kirigami.MnemonicData.enabled: false
+-                        display: Controls.AbstractButton.IconOnly
+-                        icon.width: Kirigami.Units.iconSizes.small
+-                        icon.height: Kirigami.Units.iconSizes.small
+-                        Controls.ToolTip.text: newTabAction.text + (newTabAction.shortcut ? " (" + newTabAction.shortcut + ")" : "")
+-                        Controls.ToolTip.visible: hovered
+-                        Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
++                        toolTip: newTabAction.text + (newTabAction.shortcut ? " (" + newTabAction.shortcut + ")" : "")
+                     }
+ 
+-                    Controls.ToolButton {
++                    TabStripButton {
+                         id: presetMenuButton
++                        colors: stripColors
++                        Layout.fillHeight: true
+ 
+                         objectName: "newTabPresetButton"
+                         focusPolicy: Qt.TabFocus
+@@ -1106,18 +1140,11 @@ Kirigami.ApplicationWindow {
+                         enabled: root.terminalActionsEnabled
+                         text: KI18n.i18nc("@action:button", "New Tab with Preset")
+                         icon.name: "arrow-down"
+-                        icon.width: Kirigami.Units.iconSizes.small
+-                        icon.height: Kirigami.Units.iconSizes.small
+-                        display: Controls.AbstractButton.IconOnly
+                         Kirigami.MnemonicData.enabled: false
+ 
+                         down: pressed || presetMenu.visible
+                         onClicked: presetMenu.open()
+ 
+-                        Controls.ToolTip.text: text
+-                        Controls.ToolTip.visible: (hovered || activeFocus) && !presetMenu.visible
+-                        Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
+-
+                         NewTabPresetMenu {
+                             id: presetMenu
+ 
+@@ -1129,54 +1156,21 @@ Kirigami.ApplicationWindow {
+                         }
+                     }
+ 
+-                    TerminalTabs {
+-                        id: sessionTabs
+-
+-                        Layout.fillWidth: true
+-                        Layout.minimumWidth: 0
+-                        Layout.fillHeight: true
+-                        enabled: root.terminalActionsEnabled
+-                        sessions: root.sessionModel
+-                        dragController: root.windowManager
+-                        position: root.appSettings.tabBarPosition === AppSettings.Bottom ? Controls.TabBar.Footer : Controls.TabBar.Header
+-                        outerPadding: root.visibility === Window.FullScreen ? 0 : tabFrame.height
+-                        showStatusIcons: root.appSettings.showTabStatusIcons
+-
+-                        onNewTabRequested: newTabAction.trigger()
+-                        onActivated: index => {
+-                            root.sessionModel.currentIndex = index;
+-                            root.focusTerminal();
+-                        }
+-
+-                        onContextRequested: tab => {
+-                            tabMenu.targetTab = tab;
+-                            tabMenu.popup();
+-                        }
+-
+-                        onRenameRequested: index => {
+-                            root.sessionModel.currentIndex = index;
+-                            root.showRename(root.sessionModel.currentTab);
+-                        }
+-                    }
+-
+-                    Controls.ToolButton {
++                    TabStripButton {
+                         id: menuButton
++                        colors: stripColors
++                        Layout.fillHeight: true
+ 
+                         objectName: "applicationMenuButton"
+                         focusPolicy: Qt.TabFocus
+                         Kirigami.MnemonicData.enabled: false
+                         icon.name: "application-menu"
+                         text: KI18n.i18nc("@action:button", "Application Menu")
+-                        display: Controls.AbstractButton.IconOnly
+-                        icon.width: Kirigami.Units.iconSizes.small
+-                        icon.height: Kirigami.Units.iconSizes.small
+ 
+                         down: pressed || applicationMenu.visible
+                         onClicked: applicationMenu.open()
+ 
+-                        Controls.ToolTip.text: menuAction.text + (menuAction.shortcut ? " (" + menuAction.shortcut + ")" : "")
+-                        Controls.ToolTip.visible: (hovered || activeFocus) && !applicationMenu.visible
+-                        Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
++                        toolTip: menuAction.text + (menuAction.shortcut ? " (" + menuAction.shortcut + ")" : "")
+ 
+                         Controls.Menu {
+                             id: applicationMenu
+@@ -1398,10 +1392,26 @@ Kirigami.ApplicationWindow {
+                 }
+             }
+ 
++            // without tabs under it the title bar still ends in a line
++            Rectangle {
++                objectName: "titleBarLine"
++                visible: root.visibility !== Window.FullScreen && !(root.tabBarVisible && root.appSettings.tabBarPosition === AppSettings.Top)
++                width: parent.width
++                height: root.line
++                z: 1
++                Kirigami.Theme.colorSet: Kirigami.Theme.Header
++                Kirigami.Theme.inherit: false
++                color: lineColors.line
++
++                TabStripColors {
++                    id: lineColors
++                }
++            }
++
+             ColumnLayout {
+                 id: terminalMessages
+ 
+-                height: Math.floor(implicitHeight * tabFrame.dpr) / tabFrame.dpr
++                height: Math.floor(implicitHeight * root.dpr) / root.dpr
+                 clip: true
+                 anchors.left: parent.left
+                 anchors.right: parent.right
+diff --git a/src/declarative/TabStripButton.qml b/src/declarative/TabStripButton.qml
+new file mode 100644
+index 0000000..62ae874
+--- /dev/null
++++ b/src/declarative/TabStripButton.qml
+@@ -0,0 +1,42 @@
++// SPDX-FileCopyrightText: 2026 Kwi contributors
++// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++
++import QtQuick
++import QtQuick.Controls as Controls
++import QtQuick.Templates as T
++import org.kde.kirigami as Kirigami
++
++T.ToolButton {
++    id: control
++
++    required property TabStripColors colors
++    property string toolTip: text
++
++    implicitWidth: Kirigami.Units.iconSizes.small + 2 * Kirigami.Units.smallSpacing
++    implicitHeight: Kirigami.Units.iconSizes.small
++    topPadding: 1
++    topInset: 1
++    display: Controls.AbstractButton.IconOnly
++    hoverEnabled: Application.styleHints.useHoverEffects
++    Accessible.name: text
++
++    contentItem: Item {
++        Kirigami.Icon {
++            anchors.centerIn: parent
++            width: Kirigami.Units.iconSizes.small
++            height: width
++            source: control.icon.name
++            opacity: !control.enabled ? 0.35 : control.colors.active ? 1 : 0.5
++        }
++    }
++
++    background: Rectangle {
++        color: control.down ? Qt.alpha(control.colors.hover, 2 * control.colors.hover.a) : control.hovered ? control.colors.hover : "transparent"
++        border.width: control.visualFocus ? 2 : 0
++        border.color: Kirigami.Theme.focusColor
++    }
++
++    Controls.ToolTip.text: toolTip
++    Controls.ToolTip.visible: hovered && !down
++    Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
++}
+diff --git a/src/declarative/TabStripCloseButton.qml b/src/declarative/TabStripCloseButton.qml
+new file mode 100644
+index 0000000..503ea99
+--- /dev/null
++++ b/src/declarative/TabStripCloseButton.qml
+@@ -0,0 +1,47 @@
++// SPDX-FileCopyrightText: 2026 Kwi contributors
++// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++
++import QtQuick
++import QtQuick.Templates as T
++
++T.ToolButton {
++    id: control
++
++    required property TabStripColors colors
++
++    implicitWidth: 12
++    implicitHeight: 13
++    hoverEnabled: Application.styleHints.useHoverEffects
++
++    background: Item {
++        Rectangle {
++            y: 1
++            width: 12
++            height: 12
++            radius: 6
++            color: control.colors.emboss
++        }
++
++        Rectangle {
++            width: 12
++            height: 12
++            radius: 6
++            color: Qt.rgba(0, 0, 0, control.down ? 0.55 : control.hovered ? 0.46 : 0.36)
++
++            Repeater {
++                model: [45, -45]
++
++                Rectangle {
++                    required property real modelData
++
++                    anchors.centerIn: parent
++                    width: 8
++                    height: 1.5
++                    rotation: modelData
++                    antialiasing: true
++                    color: Qt.rgba(1, 1, 1, control.down ? 0.5 : 0.75)
++                }
++            }
++        }
++    }
++}
+diff --git a/src/declarative/TabStripColors.qml b/src/declarative/TabStripColors.qml
+new file mode 100644
+index 0000000..4f48f78
+--- /dev/null
++++ b/src/declarative/TabStripColors.qml
+@@ -0,0 +1,30 @@
++// SPDX-FileCopyrightText: 2026 Kwi contributors
++// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++
++import QtQuick
++import org.kde.kirigami as Kirigami
++
++// The tab strip's colors, all shades of the title bar's.
++Item {
++    readonly property bool active: Window.active
++    readonly property bool light: Kirigami.ColorUtils.brightnessForColor(titleBar) === Kirigami.ColorUtils.Light
++
++    readonly property color titleBar: Kirigami.Theme.backgroundColor
++    // the shade the title bar ends in, as the header color is that of a taller bar
++    readonly property color tab: shade(titleBar, active ? 0.16 : 0.063)
++    readonly property real grain: active ? 1 : 0.4
++    readonly property color strip: shade(titleBar, active ? 0.225 : 0.1)
++    readonly property color line: shade(strip, active ? 0.4 : 0.25)
++    readonly property color outline: shade(strip, active ? 0.37 : 0.25)
++    readonly property color separator: Qt.rgba(0, 0, 0, active ? 0.64 : 0.44)
++    readonly property color highlight: Qt.rgba(1, 1, 1, light ? 0.15 : 0.05)
++    readonly property color hover: Qt.rgba(0, 0, 0, light ? 0.08 : 0.16)
++    readonly property color emboss: light ? Qt.rgba(1, 1, 1, active ? 0.5 : 0.3) : Qt.rgba(0, 0, 0, 0.4)
++    readonly property color glyph: Qt.alpha(Kirigami.Theme.textColor, active ? 0.72 : 0.94)
++
++    visible: false
++
++    function shade(base: color, amount: real): color {
++        return Qt.tint(base, Qt.rgba(0, 0, 0, amount));
++    }
++}
+diff --git a/src/declarative/TabStripFrame.qml b/src/declarative/TabStripFrame.qml
+new file mode 100644
+index 0000000..4464c12
+--- /dev/null
++++ b/src/declarative/TabStripFrame.qml
+@@ -0,0 +1,106 @@
++// SPDX-FileCopyrightText: 2026 Kwi contributors
++// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++
++import QtQuick
++
++// One tab's frame. The selected tab hangs from the title bar and is open towards it.
++Item {
++    id: root
++
++    required property TabStripColors colors
++    required property real line
++    property bool selected: false
++    property bool hovered: false
++    property bool lifted: false
++    property bool first: false
++    property bool beforeSelected: false
++
++    Rectangle {
++        y: root.line
++        width: parent.width
++        height: parent.height - y
++        visible: root.lifted && !root.selected
++        color: root.colors.strip
++    }
++
++    Rectangle {
++        y: root.line
++        width: parent.width
++        height: parent.height - y
++        visible: root.hovered && !root.selected
++        color: root.colors.hover
++    }
++
++    Rectangle {
++        x: parent.width - width
++        y: root.line
++        width: root.line
++        height: parent.height - y
++        visible: !root.selected && !root.beforeSelected
++        color: root.colors.separator
++    }
++
++    Rectangle {
++        width: parent.width - root.line
++        height: 2 * root.line
++        visible: root.selected
++        color: root.colors.tab
++    }
++
++    Item {
++        // The outline takes the place of the previous tab's separator.
++        x: -root.line
++        y: root.line
++        width: parent.width + root.line
++        height: parent.height - 3 * root.line
++        visible: root.selected
++        clip: true
++
++        Rectangle {
++            y: -radiusSize
++            width: parent.width
++            height: parent.height + radiusSize
++            bottomLeftRadius: root.first ? 0 : radiusSize
++            bottomRightRadius: radiusSize
++            color: root.colors.tab
++            border.width: root.line
++            border.color: root.colors.outline
++
++            readonly property real radiusSize: 2
++
++            Rectangle {
++                anchors.bottom: parent.bottom
++                anchors.bottomMargin: root.line
++                x: 2 * root.line
++                width: parent.width - 2 * x
++                height: root.line
++                color: root.colors.highlight
++            }
++        }
++    }
++
++    // the title bar's fine grain runs on into the tab
++    Canvas {
++        width: parent.width - root.line
++        height: parent.height - 3 * root.line
++        visible: root.selected
++        opacity: root.colors.grain
++
++        onPaint: {
++            const context = getContext("2d");
++            const pixels = context.createImageData(width, height);
++            let seed = 1;
++
++            for (let i = 0; i < pixels.data.length; i += 4) {
++                seed = seed * 16807 % 2147483647;
++                const white = seed % 2 * 255;
++                pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = white;
++                pixels.data[i + 3] = seed / 2147483647 * (white ? 11 : 6);
++            }
++
++            context.clearRect(0, 0, width, height);
++            // without the last four Qt copies nothing
++            context.putImageData(pixels, 0, 0, 0, 0, width, height);
++        }
++    }
++}
+diff --git a/src/declarative/TerminalTabButton.qml b/src/declarative/TerminalTabButton.qml
+index 930878a..358f1ba 100644
+--- a/src/declarative/TerminalTabButton.qml
++++ b/src/declarative/TerminalTabButton.qml
+@@ -6,7 +6,6 @@
+ 
+ import QtQuick
+ import QtQuick.Controls as Controls
+-import QtQuick.Layouts
+ import org.kde.ki18n
+ import org.kde.kirigami as Kirigami
+ import org.kde.kwi
+@@ -19,7 +18,12 @@ Controls.TabButton {
+     readonly property TerminalSession session: tab?.currentSession ?? null
+     readonly property string title: tab?.title ?? ""
+     readonly property string statusIcon: tab?.attention ? "notifications" : (session?.iconName ?? "")
+-    property real outerPadding: 0
++    required property TabStripColors colors
++    property real line: 1
++    property bool moving: false
++    property bool beforeSelected: false
++    // the title keeps clear of the close button and the icon alike, so it stays centered
++    readonly property real sideRoom: closeButton.x + closeButton.width + Kirigami.Units.smallSpacing
+     property bool showStatusIcons: true
+     property bool draggable: false
+     property bool dragging: false
+@@ -37,20 +41,21 @@ Controls.TabButton {
+ 
+     objectName: "terminalTab" + index
+ 
+-    // Avoid painting the title twice with qqc2-desktop-style.
+-    // HACK: Union's QWidget style skips tab frames with empty native text.
+-    // Keep one space until it paints frames without native text or icons.
+-    text: " "
+-    leftPadding: Kirigami.Units.smallSpacing * 2
+-    rightPadding: leftPadding
+-    topPadding: Kirigami.Units.smallSpacing
+-    bottomPadding: Kirigami.Units.smallSpacing
+-    // HACK: Desktop's tab background uses anchors instead of control insets.
+-    background.anchors.topMargin: topInset
+-    background.anchors.bottomMargin: bottomInset
+-    implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset, implicitContentWidth + leftPadding + rightPadding)
+-    // Reserve progress space even when hidden to keep the tab height stable.
+-    implicitHeight: Math.max(implicitBackgroundHeight, implicitContentHeight + topPadding + bottomPadding, titleLabel.implicitHeight + 2 * (progress.height + progress.frameMargin) + Kirigami.Units.smallSpacing / 2) + outerPadding
++    background: TabStripFrame {
++        objectName: "terminalTabFrame" + control.index
++        colors: control.colors
++        line: control.line
++        first: control.index === 0
++        selected: control.checked
++        beforeSelected: control.beforeSelected
++        hovered: tabHover.hovered
++        lifted: control.moving
++    }
++
++    padding: 0
++    topPadding: line
++    implicitWidth: titleLabel.implicitWidth + 2 * sideRoom
++    implicitHeight: Math.max(22, Math.ceil(titleLabel.implicitHeight) + 6) + line
+     Accessible.role: Accessible.PageTab
+     Accessible.name: tab?.attention ? KI18n.i18nc("@info:accessibility", "%1, needs attention", title) : tab?.hasUnreadOutput ? KI18n.i18nc("@info:accessibility", "%1, new output", title) : title
+     Accessible.description: progressDescription
+@@ -64,87 +69,96 @@ Controls.TabButton {
+     }
+ 
+     contentItem: Item {
+-        implicitWidth: tabContents.implicitWidth
+-        implicitHeight: tabContents.implicitHeight
+-
+-        RowLayout {
+-            id: tabContents
+-
+-            y: control.topInset
+-            width: parent.width
+-            height: control.height - control.topInset - control.bottomInset - control.topPadding - control.bottomPadding
+-            spacing: Kirigami.Units.smallSpacing
+-
+-            Kirigami.Icon {
+-                objectName: "terminalTabIcon" + control.index
+-                visible: control.showStatusIcons && control.statusIcon.length > 0
+-                Layout.preferredWidth: Kirigami.Units.iconSizes.small
+-                Layout.preferredHeight: Kirigami.Units.iconSizes.small
+-                source: control.statusIcon
+-                Kirigami.Theme.textColor: titleLabel.color
+-            }
+-
+-            Controls.Label {
+-                id: titleLabel
+-
+-                objectName: "terminalTabLabel" + control.index
+-                Layout.fillWidth: true
+-                text: control.title
+-                font: control.font
+-                textFormat: Text.PlainText
+-                elide: Text.ElideRight
+-
+-                states: State {
+-                    when: control.tab?.hasUnreadOutput ?? false
+-                    PropertyChanges {
+-                        // HACK: Use a 50/50 blend of normal and active text colors. This works
+-                        // around many (especially light) color schemes not providing pleasing
+-                        // contrast between `activeTextColor` and the background. It's not great
+-                        // to let the color schemes get away with this, but it's pragmatic for
+-                        // now. On the back of Union theming, we may revisit tab button theming
+-                        // later on and perhaps move toward background effects.
+-                        titleLabel.color: Qt.tint(titleLabel.Kirigami.Theme.textColor, Qt.alpha(titleLabel.Kirigami.Theme.activeTextColor, 0.5))
+-                    }
++        Controls.Label {
++            id: titleLabel
++
++            objectName: "terminalTabLabel" + control.index
++            anchors.left: parent.left
++            anchors.right: parent.right
++            anchors.leftMargin: control.sideRoom
++            anchors.rightMargin: control.sideRoom
++            anchors.verticalCenter: parent.verticalCenter
++            horizontalAlignment: Text.AlignHCenter
++            text: control.title
++            font.family: Kirigami.Theme.defaultFont.family
++            font.pointSize: Kirigami.Theme.defaultFont.pointSize * 11 / 13
++            font.bold: true
++            textFormat: Text.PlainText
++            elide: Text.ElideMiddle
++            color: control.colors.glyph
++            style: Text.Raised
++            styleColor: control.colors.emboss
++
++            states: State {
++                when: control.enabled && (control.tab?.hasUnreadOutput ?? false)
++                PropertyChanges {
++                    // Many light color schemes give the active color too little contrast on its own.
++                    titleLabel.color: Qt.tint(titleLabel.Kirigami.Theme.textColor, Qt.alpha(titleLabel.Kirigami.Theme.activeTextColor, 0.5))
+                 }
+             }
++        }
+ 
+-            TabCloseButton {
+-                id: closeButton
++        TabStripCloseButton {
++            id: closeButton
+ 
+-                objectName: "closeTerminalTab" + control.index
+-                Kirigami.MnemonicData.enabled: false
++            objectName: "closeTerminalTab" + control.index
++            Kirigami.MnemonicData.enabled: false
+ 
+-                readonly property string closeLabel: KI18n.i18nc("@action:button", "Close %1", control.title)
++            readonly property string closeLabel: KI18n.i18nc("@action:button", "Close %1", control.title)
+ 
+-                Layout.alignment: Qt.AlignVCenter
+-                selected: control.checked
+-                // Match QTabBar by leaving keyboard access to the Close Tab action.
+-                focusPolicy: Qt.NoFocus
++            x: 7
++            anchors.verticalCenter: parent.verticalCenter
++            colors: control.colors
++            opacity: tabHover.hovered || down ? 1 : 0
++            // Match QTabBar by leaving keyboard access to the Close Tab action.
++            focusPolicy: Qt.NoFocus
+ 
+-                // A terminal title's ampersands must not create Qt button shortcuts.
+-                text: closeLabel.replace(/&/g, "&&")
+-                Accessible.name: closeLabel
+-                onClicked: control.closeRequested()
++            // A terminal title's ampersands must not create Qt button shortcuts.
++            text: closeLabel.replace(/&/g, "&&")
++            Accessible.name: closeLabel
++            onClicked: control.closeRequested()
+ 
+-                Controls.ToolTip.text: TextFormatting.plainTextToHtml(closeLabel)
+-                Controls.ToolTip.visible: hovered
+-                Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
+-            }
++            Controls.ToolTip.text: TextFormatting.plainTextToHtml(closeLabel)
++            Controls.ToolTip.visible: hovered
++            Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
++        }
++
++        Kirigami.Icon {
++            objectName: "terminalTabIcon" + control.index
++            visible: control.showStatusIcons && control.statusIcon.length > 0
++            anchors.right: parent.right
++            anchors.rightMargin: closeButton.x - 2
++            anchors.verticalCenter: parent.verticalCenter
++            width: Kirigami.Units.iconSizes.small
++            height: width
++            source: control.statusIcon
++            Kirigami.Theme.textColor: titleLabel.color
++        }
++
++        Rectangle {
++            anchors.fill: parent
++            anchors.margins: 1
++            visible: control.visualFocus
++            color: "transparent"
++            border.width: 2
++            border.color: Kirigami.Theme.focusColor
+         }
+     }
+ 
++    HoverHandler {
++        id: tabHover
++    }
++
+     SessionProgress {
+         id: progress
+ 
+-        readonly property real frameMargin: 2
+-
+         objectName: "terminalTabProgress" + control.index
+-        y: control.Controls.TabBar.position === Controls.TabBar.Footer ? frameMargin : control.height - height - frameMargin
++        y: control.height - height - 4 * control.line
+         anchors.left: parent.left
+         anchors.right: parent.right
+-        anchors.leftMargin: control.leftPadding
+-        anchors.rightMargin: control.rightPadding
+-        height: Kirigami.Units.smallSpacing
++        anchors.leftMargin: closeButton.x
++        anchors.rightMargin: closeButton.x
++        height: 2
+         session: control.session
+         Accessible.name: control.title
+     }
+diff --git a/src/declarative/TerminalTabs.qml b/src/declarative/TerminalTabs.qml
+index eb62132..e6147bb 100644
+--- a/src/declarative/TerminalTabs.qml
++++ b/src/declarative/TerminalTabs.qml
+@@ -16,25 +16,14 @@ RowLayout {
+     required property TabModel sessions
+     property WindowManager dragController: null
+     property int position: Controls.TabBar.Header
+-    property real outerPadding: 0
++    required property TabStripColors colors
++    property real line: 1
++    readonly property real narrowestTab: Math.round(Kirigami.Units.gridUnit * 5.5)
+     property bool showStatusIcons: true
+     readonly property int count: tabBar.count
+     readonly property int currentIndex: sessions.currentIndex
+     readonly property ListView view: tabBar.contentItem as ListView
+-    readonly property bool overflowing: count * Kirigami.Units.gridUnit * 4 > width
+-
+-    // Clip the selected tab's frame opening to the scrolled viewport.
+-    readonly property real viewportLeft: tabBar.x + view.x
+-    readonly property real currentTabX: {
+-        const current = tabBar.currentItem;
+-
+-        if (!current)
+-            return 0;
+-
+-        return dragHelper.local && dragHelper.tab === current ? dragHelper.tabX : current.x - view.contentX;
+-    }
+-    readonly property real selectedTabLeft: viewportLeft + Math.max(0, Math.min(view.width, currentTabX))
+-    readonly property real selectedTabRight: viewportLeft + Math.max(0, Math.min(view.width, currentTabX + (tabBar.currentItem ? tabBar.currentItem.width : 0)))
++    readonly property bool overflowing: count * narrowestTab > width
+ 
+     // originX remains the content's left edge in right-to-left layouts.
+     readonly property real occupiedLeft: view.originX - view.contentX
+@@ -148,20 +137,17 @@ RowLayout {
+         view.contentX = Math.max(view.originX, Math.min(view.originX + Math.max(0, view.contentWidth - view.width), view.contentX + distance));
+     }
+ 
+-    Controls.ToolButton {
++    TabStripButton {
+         objectName: "previousTabsButton"
++        colors: root.colors
++        Layout.fillHeight: true
+         Kirigami.MnemonicData.enabled: false
+         visible: root.overflowing
+         enabled: !root.view.atXBeginning
+         icon.name: "arrow-left"
+         text: KI18n.i18nc("@action:button", "Scroll Tabs Left")
+-        display: Controls.AbstractButton.IconOnly
+ 
+         onClicked: root.scrollTabs(-root.view.width / 2)
+-
+-        Controls.ToolTip.text: text
+-        Controls.ToolTip.visible: hovered
+-        Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
+     }
+ 
+     Controls.TabBar {
+@@ -172,10 +158,8 @@ RowLayout {
+         background: null
+         Layout.fillWidth: true
+         Layout.fillHeight: true
+-        // Keep the outer inset from being rounded to a whole logical pixel.
+-        Layout.preferredHeight: Math.ceil(implicitHeight - root.outerPadding) + root.outerPadding
+-        Layout.topMargin: position === Controls.TabBar.Footer ? -root.outerPadding : 0
+-        Layout.bottomMargin: position === Controls.TabBar.Header ? -root.outerPadding : 0
++        padding: 0
++        spacing: 0
+         clip: true
+         position: root.position
+         currentIndex: root.sessions.currentIndex
+@@ -192,24 +176,7 @@ RowLayout {
+         implicitHeight: Math.max(implicitBackgroundHeight + topInset + bottomInset, contentItem.implicitHeight + topPadding + bottomPadding)
+         contentHeight: availableHeight
+ 
+-        // Use Qt's clip rounding for the outer margin.
+-        Item {
+-            parent: tabBar
+-            width: parent.width
+-            height: root.outerPadding
+-            y: root.position === Controls.TabBar.Header ? 0 : parent.height - height
+-            z: 2
+-            clip: true
+-
+-            Rectangle {
+-                y: -parent.y
+-                width: tabBar.width
+-                height: tabBar.height
+-                color: root.Kirigami.Theme.backgroundColor
+-            }
+-        }
+-
+-        readonly property real tabWidth: Math.max(Kirigami.Units.gridUnit * 4, Math.min(Kirigami.Units.gridUnit * 14, width / Math.max(1, count)))
++        readonly property real tabWidth: Math.max(root.narrowestTab, Math.min(Kirigami.Units.gridUnit * 14, Math.floor(width / Math.max(1, count) / root.line) * root.line))
+ 
+         function revealCurrent(): void {
+             setCurrentIndex(root.sessions.currentIndex);
+@@ -270,29 +237,20 @@ RowLayout {
+ 
+                 width: tabBar.tabWidth
+                 height: tabBar.availableHeight
+-                outerPadding: root.outerPadding
+-                // Keep the native background height exact at fractional scales.
+-                topInset: root.position === Controls.TabBar.Header ? height - root.height : 0
+-                bottomInset: root.position === Controls.TabBar.Footer ? root.outerPadding : 0
++                colors: root.colors
++                line: root.line
+                 showStatusIcons: root.showStatusIcons
+                 checked: index === root.sessions.currentIndex
++                beforeSelected: index + 1 === root.sessions.currentIndex && !dragHelper.local
+                 draggable: root.dragController !== null
+                 dragging: dragHelper.Drag.active && dragHelper.tab === tabButton
+-                readonly property bool moving: dragHelper.local && dragHelper.tab === tabButton
+-                z: moving ? 1 : 0
++                moving: dragHelper.local && dragHelper.tab === tabButton
++                z: moving ? 2 : checked ? 1 : 0
+ 
+                 transform: Translate {
+                     x: tabButton.moving ? dragHelper.tabX - tabButton.x + root.view.contentX : 0
+                 }
+ 
+-                // Carry the toolbar surface behind the moving tab's styled background.
+-                Rectangle {
+-                    anchors.fill: parent
+-                    z: -2
+-                    visible: tabButton.moving
+-                    color: Kirigami.Theme.backgroundColor
+-                }
+-
+                 DropArea {
+                     id: contentDrop
+ 
+@@ -481,19 +439,16 @@ RowLayout {
+         }
+     }
+ 
+-    Controls.ToolButton {
++    TabStripButton {
+         objectName: "nextTabsButton"
++        colors: root.colors
++        Layout.fillHeight: true
+         Kirigami.MnemonicData.enabled: false
+         visible: root.overflowing
+         enabled: !root.view.atXEnd
+         icon.name: "arrow-right"
+         text: KI18n.i18nc("@action:button", "Scroll Tabs Right")
+-        display: Controls.AbstractButton.IconOnly
+ 
+         onClicked: root.scrollTabs(root.view.width / 2)
+-
+-        Controls.ToolTip.text: text
+-        Controls.ToolTip.visible: hovered
+-        Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
+     }
+ }
+-- 
+2.98.0
+

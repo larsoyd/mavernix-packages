@@ -1,0 +1,20 @@
+diff --git a/scripts/xdg-open.in b/scripts/xdg-open.in
+index feacc1f..33a23f1 100755
+--- a/scripts/xdg-open.in
++++ b/scripts/xdg-open.in
+@@ -590,6 +590,15 @@ if [ -z "${url}" ] ; then
+     exit_failure_syntax "file or URL argument missing"
+ fi
+ 
++# a mavernix session opens it as its own service so the caller neither waits nor lends its env
++if [ "$XDG_SESSION_DESKTOP" = mavernix ]; then
++    if [ -n "$MAVERNIX_OPEN_HERE" ]; then
++        unset MAVERNIX_OPEN_HERE
++    elif command -v mavernix-open >/dev/null 2>&1 && mavernix-open "$url"; then
++        exit_success
++    fi
++fi
++
+ detectDE
+ 
+ if [ x"$DE" = x"" ]; then

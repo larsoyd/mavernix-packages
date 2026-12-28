@@ -1,0 +1,189 @@
+diff --git a/Kvantum/style/Kvantum.cpp b/Kvantum/style/Kvantum.cpp
+index 449f0c2..548278d 100644
+--- a/Kvantum/style/Kvantum.cpp
++++ b/Kvantum/style/Kvantum.cpp
+@@ -10445,6 +10445,8 @@ void Style::drawControl(QStyle::ControlElement element,
+                 {
+                   lspec.normalColor = lspec1.normalColor;
+                   lspec.normalInactiveColor = lspec1.normalInactiveColor;
++                  lspec.normalBottomColor = lspec1.normalBottomColor;
++                  lspec.normalInactiveBottomColor = lspec1.normalInactiveBottomColor;
+                 }
+               }
+             }
+@@ -10463,6 +10465,8 @@ void Style::drawControl(QStyle::ControlElement element,
+                 {
+                   lspec.normalColor = lspec1.normalColor;
+                   lspec.normalInactiveColor = lspec1.normalInactiveColor;
++                  lspec.normalBottomColor = lspec1.normalBottomColor;
++                  lspec.normalInactiveBottomColor = lspec1.normalInactiveBottomColor;
+                 }
+               }
+             }
+@@ -10495,6 +10499,7 @@ void Style::drawControl(QStyle::ControlElement element,
+                 if (isNormal)
+                 {
+                   lspec.normalColor = lspec.normalInactiveColor = getName(col);
++                  lspec.normalBottomColor = lspec.normalInactiveBottomColor = QString();
+                 }
+ 
+                 if (/*inPlasma ||*/ noPanel)
+@@ -10618,6 +10623,7 @@ void Style::drawControl(QStyle::ControlElement element,
+           {
+             lspec.normalColor = getName(opt->palette.color(QPalette::Active,QPalette::ButtonText));
+             lspec.normalInactiveColor = getName(opt->palette.color(QPalette::Inactive,QPalette::ButtonText));
++            lspec.normalBottomColor = lspec.normalInactiveBottomColor = QString();
+           }
+         }
+ 
+diff --git a/Kvantum/style/rendering.cpp b/Kvantum/style/rendering.cpp
+index 7d7974e..a2abeeb 100644
+--- a/Kvantum/style/rendering.cpp
++++ b/Kvantum/style/rendering.cpp
+@@ -1033,33 +1033,55 @@ void Style::renderLabel(
+     }
+ 
+     QColor normalColor = getFromRGBA(lspec.normalColor);
+-    if (state != 0 && !(isPlasma_ && tialign == Qt::ToolButtonIconOnly))
++    QColor disabledCol;
++    if (isInactive)
++      disabledCol = getFromRGBA(lspec.disabledInactiveColor);
++    if (!disabledCol.isValid())
++      disabledCol = getFromRGBA(lspec.disabledColor);
++    if ((state != 0 || disabledCol.isValid())
++        && !(isPlasma_ && tialign == Qt::ToolButtonIconOnly))
+     {
+       QColor txtCol;
++      QColor bottomCol;
++      /* an inactive bottom falls back to the active one */
++      auto pickBottom = [&](const QString &inactive, const QString &active) {
++        if (isInactive)
++          bottomCol = getFromRGBA(inactive);
++        if (!bottomCol.isValid())
++          bottomCol = getFromRGBA(active);
++      };
+       switch (state) {
++        case 0:
++          txtCol = disabledCol;
++          pickBottom(lspec.disabledInactiveBottomColor, lspec.disabledBottomColor);
++          break;
+         case 1:
+           if (isInactive)
+             txtCol = getFromRGBA(lspec.normalInactiveColor);
+           if (!txtCol.isValid())
+             txtCol = normalColor;
++          pickBottom(lspec.normalInactiveBottomColor, lspec.normalBottomColor);
+           break;
+         case 2 :
+           if (isInactive)
+             txtCol = getFromRGBA(lspec.focusInactiveColor);
+           if (!txtCol.isValid())
+             txtCol = getFromRGBA(lspec.focusColor);
++          pickBottom(lspec.focusInactiveBottomColor, lspec.focusBottomColor);
+           break;
+         case 3 :
+           if (isInactive)
+             txtCol = getFromRGBA(lspec.pressInactiveColor);
+           if (!txtCol.isValid())
+             txtCol = getFromRGBA(lspec.pressColor);
++          pickBottom(lspec.pressInactiveBottomColor, lspec.pressBottomColor);
+           break;
+         case 4 :
+           if (isInactive)
+             txtCol = getFromRGBA(lspec.toggleInactiveColor);
+           if (!txtCol.isValid())
+             txtCol = getFromRGBA(lspec.toggleColor);
++          pickBottom(lspec.toggleInactiveBottomColor, lspec.toggleBottomColor);
+           break;
+         default : // -1
+           if (isInactive)
+@@ -1109,7 +1131,26 @@ void Style::renderLabel(
+       painter->save();
+       painter->setOpacity(txtCol.alphaF());
+       txtCol.setAlpha(255);
+-      painter->setPen(txtCol);
++      if (bottomCol.isValid())
++      {
++        /* the gradient spans the ink of the text, top to bottom, on whole pixels */
++        QRect ink = painter->boundingRect(rtext,talign,text);
++        if (!text.contains(QLatin1Char('\n')))
++        {
++          QFontMetrics fm(painter->font());
++          int baseline = ink.top() + fm.ascent();
++          QRect tight = fm.tightBoundingRect(text);
++          ink.setTop(baseline + tight.top());
++          ink.setBottom(baseline + tight.bottom());
++        }
++        bottomCol.setAlpha(255);
++        QLinearGradient gradient(0, ink.top(), 0, ink.bottom() + 1);
++        gradient.setColorAt(0, txtCol);
++        gradient.setColorAt(1, bottomCol);
++        painter->setPen(QPen(QBrush(gradient), 1));
++      }
++      else
++        painter->setPen(txtCol);
+       painter->drawText(rtext,talign,text);
+       painter->restore();
+       if (lspec.boldFont)
+diff --git a/Kvantum/style/themeconfig/ThemeConfig.cpp b/Kvantum/style/themeconfig/ThemeConfig.cpp
+index 2dc5116..9ec65e8 100644
+--- a/Kvantum/style/themeconfig/ThemeConfig.cpp
++++ b/Kvantum/style/themeconfig/ThemeConfig.cpp
+@@ -399,6 +399,32 @@ label_spec ThemeConfig::getLabelSpec(const QString &elementName)
+       r.toggleInactiveColor = v.toString();
+     }
+ 
++    v = getValue(elementName,KSL("text.disabled.color"), i);
++    r.disabledColor = v.toString();
++    v = getValue(elementName,KSL("text.disabled.inactive.color"), i);
++    r.disabledInactiveColor = v.toString();
++
++    v = getValue(elementName,KSL("text.normal.bottom.color"), i);
++    r.normalBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.normal.inactive.bottom.color"), i);
++    r.normalInactiveBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.focus.bottom.color"), i);
++    r.focusBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.focus.inactive.bottom.color"), i);
++    r.focusInactiveBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.press.bottom.color"), i);
++    r.pressBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.press.inactive.bottom.color"), i);
++    r.pressInactiveBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.toggle.bottom.color"), i);
++    r.toggleBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.toggle.inactive.bottom.color"), i);
++    r.toggleInactiveBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.disabled.bottom.color"), i);
++    r.disabledBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.disabled.inactive.bottom.color"), i);
++    r.disabledInactiveBottomColor = v.toString();
++
+     /* because finding longest texts of combo boxes isn't CPU-friendly and since
+        combos can have menu popups, we don't make menu and combo texts bold or italic */
+     if (elementName != "MenuItem"
+diff --git a/Kvantum/style/themeconfig/specs.h b/Kvantum/style/themeconfig/specs.h
+index e5678eb..a0c1a67 100644
+--- a/Kvantum/style/themeconfig/specs.h
++++ b/Kvantum/style/themeconfig/specs.h
+@@ -392,6 +392,20 @@ typedef struct {
+   /* toggled text color */
+   QString toggleColor;
+   QString toggleInactiveColor;
++  /* disabled text color, the stock dimmed color if empty */
++  QString disabledColor;
++  QString disabledInactiveColor;
++  /* bottom colors of vertical text gradients, the colors above are their tops */
++  QString normalBottomColor;
++  QString normalInactiveBottomColor;
++  QString focusBottomColor;
++  QString focusInactiveBottomColor;
++  QString pressBottomColor;
++  QString pressInactiveBottomColor;
++  QString toggleBottomColor;
++  QString toggleInactiveBottomColor;
++  QString disabledBottomColor;
++  QString disabledInactiveBottomColor;
+   /* use bold font? */
+   bool boldFont;
+   /* the weight of the bold font (if any) */

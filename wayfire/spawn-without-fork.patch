@@ -1,0 +1,200 @@
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 6c618016..3db22e3a 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -20,6 +20,11 @@
+ #include "wayfire/touch/touch.hpp"
+ #include "wayfire/view.hpp"
+ #include <sys/wait.h>
++#include <sys/resource.h>
++#include <sched.h>
++#include <signal.h>
++#include <spawn.h>
++#include <map>
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <float.h>
+@@ -573,94 +578,114 @@ std::vector<wayfire_view> wf::compositor_core_t::get_all_views()
+     return wf::tracking_allocator_t<view_interface_t>::get().get_all();
+ }
+ 
++namespace
++{
++struct spawn_job_t
++{
++    char *const *argv;
++    char *const *envp;
++    rlimit nofile;
++    posix_spawn_file_actions_t actions;
++    posix_spawnattr_t attr;
++    std::vector<char> stack;
++    pid_t pid = 0;
++};
++
++/* Shares the compositor's memory, so it only sets the limit and hands over to posix_spawn. The
++ * command's parent then exits at once, which disowns it. */
++int start_disowned(void *data)
++{
++    auto job = static_cast<spawn_job_t*>(data);
++    setrlimit(RLIMIT_NOFILE, &job->nofile);
++    int err = posix_spawn(&job->pid, "/bin/sh", &job->actions, &job->attr, job->argv, job->envp);
++    _exit(err == 0 ? 0 : 1);
++}
++}
++
+ /**
+  * Upon successful execution, returns the PID of the child process.
+  * Returns 0 in case of failure.
++ *
++ * Nothing here copies the compositor's memory as fork would, so the time taken does not grow
++ * with the compositor's size.
+  */
+ pid_t wf::compositor_core_impl_t::run(std::string command)
+ {
+-    static constexpr size_t READ_END  = 0;
+-    static constexpr size_t WRITE_END = 1;
+-
+-    int pipe_fd[2];
+-    int ret = pipe2(pipe_fd, O_CLOEXEC);
+-    if (ret == -1)
++    std::map<std::string, std::string> overrides = {{"_JAVA_AWT_WM_NONREPARENTING", "1"}};
++#if WF_HAS_XWAYLAND
++    if (!xwayland_get_display().empty())
+     {
+-        LOGE("wf::compositor_core_impl_t::run: failed to create pipe2: ", strerror(errno));
+-        return 0;
++        overrides["DISPLAY"] = xwayland_get_display();
+     }
+ 
+-    /* The following is a "hack" for disowning the child processes,
+-     * otherwise they will simply stay as zombie processes */
+-    pid_t pid = fork();
+-    if (!pid)
+-    {
+-        restore_nofile_limit();
+-        pid = fork();
+-        if (!pid)
+-        {
+-            close(pipe_fd[READ_END]);
+-            close(pipe_fd[WRITE_END]);
+-
+-            setenv("_JAVA_AWT_WM_NONREPARENTING", "1", 1);
+-            setenv("WAYLAND_DISPLAY", wayland_display.c_str(), 1);
+-#if WF_HAS_XWAYLAND
+-            if (!xwayland_get_display().empty())
+-            {
+-                setenv("DISPLAY", xwayland_get_display().c_str(), 1);
+-            }
+-
+ #endif
+-            if (discard_command_output)
+-            {
+-                int dev_null = open("/dev/null", O_WRONLY);
+-                dup2(dev_null, 1);
+-                dup2(dev_null, 2);
+-                close(dev_null);
+-            }
+ 
+-            _exit(execl("/bin/sh", "/bin/sh", "-c", command.c_str(), NULL));
+-        } else
++    std::vector<std::string> env;
++    for (char **entry = environ; *entry; entry++)
++    {
++        std::string line = *entry;
++        if (!overrides.count(line.substr(0, line.find('='))))
+         {
+-            close(pipe_fd[READ_END]);
+-            int ret = write(pipe_fd[WRITE_END], (void*)(&pid), sizeof(pid));
+-            close(pipe_fd[WRITE_END]);
+-            _exit(ret != sizeof(pid) ? 1 : 0);
++            env.push_back(line);
+         }
+-    } else
++    }
++
++    for (auto& [name, value] : overrides)
+     {
+-        close(pipe_fd[WRITE_END]);
++        env.push_back(name + "=" + value);
++    }
+ 
+-        int status;
+-        waitpid(pid, &status, 0);
++    std::vector<char*> envp;
++    for (auto& line : env)
++    {
++        envp.push_back(line.data());
++    }
+ 
+-        // Return 0 if the child process didn't run or didn't exit normally, or returns a non-zero return
+-        // value.
+-        pid_t child_pid{};
+-        if (WIFEXITED(status) && (WEXITSTATUS(status) == 0))
+-        {
+-            int ret = read(pipe_fd[READ_END], &child_pid, sizeof(child_pid));
+-            if (ret != sizeof(child_pid))
+-            {
+-                // This is consider to be an error (even though theoretically a partial read would require an
+-                // attempt to continue).
+-                child_pid = 0;
+-                if (ret == -1)
+-                {
+-                    LOGE("wf::compositor_core_impl_t::run(\"", command,
+-                        "\"): failed to read PID from pipe end: ", strerror(errno));
+-                } else
+-                {
+-                    LOGE("wf::compositor_core_impl_t::run(\"", command,
+-                        "\"): short read of PID from pipe end, got ", std::to_string(ret), " bytes");
+-                }
+-            }
+-        }
++    envp.push_back(nullptr);
++    std::string shell = "/bin/sh", flag = "-c";
++    char *argv[] = {shell.data(), flag.data(), command.data(), nullptr};
++
++    spawn_job_t job;
++    job.argv  = argv;
++    job.envp  = envp.data();
++    job.nofile = user_maxfiles;
++    job.stack.resize(64 * 1024);
++    posix_spawn_file_actions_init(&job.actions);
++    if (discard_command_output)
++    {
++        posix_spawn_file_actions_addopen(&job.actions, 1, "/dev/null", O_WRONLY, 0);
++        posix_spawn_file_actions_adddup2(&job.actions, 1, 2);
++    }
+ 
+-        close(pipe_fd[READ_END]);
++    /* Blocked until the middle child is gone, so no compositor handler can run inside it. */
++    sigset_t all, mask;
++    sigfillset(&all);
++    pthread_sigmask(SIG_SETMASK, &all, &mask);
++    posix_spawnattr_init(&job.attr);
++    posix_spawnattr_setflags(&job.attr, POSIX_SPAWN_SETSIGMASK);
++    posix_spawnattr_setsigmask(&job.attr, &mask);
++
++    pid_t middle = clone(start_disowned, job.stack.data() + job.stack.size(),
++        CLONE_VM | CLONE_VFORK | SIGCHLD, &job);
++    int clone_errno = errno;
++    pthread_sigmask(SIG_SETMASK, &mask, nullptr);
++    posix_spawnattr_destroy(&job.attr);
++    posix_spawn_file_actions_destroy(&job.actions);
++    if (middle == -1)
++    {
++        LOGE("wf::compositor_core_impl_t::run(\"", command, "\"): clone failed: ", strerror(clone_errno));
++        return 0;
++    }
+ 
+-        return child_pid;
++    int status;
++    waitpid(middle, &status, 0);
++    if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0))
++    {
++        LOGE("wf::compositor_core_impl_t::run(\"", command, "\"): could not start the command");
++        return 0;
+     }
++
++    return job.pid;
+ }
+ 
+ std::string wf::compositor_core_impl_t::get_xwayland_display()

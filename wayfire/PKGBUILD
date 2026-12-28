@@ -1,0 +1,145 @@
+# Maintainer: Balló György <ballogyor+arch at gmail dot com>
+# Contributor: Adrian Perez de Castro <aperez@igalia.com>
+
+pkgname=wayfire
+pkgver=0.11.0
+pkgrel=1
+pkgdesc='3D Wayland compositor, inspired by Compiz and based on wlroots'
+arch=(x86_64)
+url='https://wayfire.org/'
+license=(MIT)
+depends=(
+  cairo
+  glib2
+  glibc
+  libevdev
+  libgcc
+  libglvnd
+  libgomp
+  libinput
+  libjpeg-turbo
+  libpng
+  libstdc++
+  libxcb
+  libxkbcommon
+  pango
+  pixman
+  python
+  systemd-libs
+  wayland
+  "wf-config>=${pkgver%.*}.0"
+  wlroots0.20
+  yyjson
+)
+makedepends=(
+  doctest
+  git
+  glm
+  meson
+  vulkan-headers
+  wayland-protocols
+)
+checkdepends=(xorg-xwayland)
+source=(
+  "git+https://github.com/WayfireWM/wayfire.git#tag=v$pkgver"
+  git+https://github.com/WayfireWM/wf-config.git
+  git+https://github.com/WayfireWM/wf-utils.git
+  git+https://github.com/WayfireWM/wf-touch.git
+  git+https://github.com/WayfireWM/wf-json.git
+  wlroots-vkfx::git+https://gitlab.freedesktop.org/ammen99/wlroots.git
+)
+b2sums=(
+  e647a8c659fdcad29dfdc3fdbf0041607030c79ba176e6eea6fcdca533feb56411ec7d86b12cc1372849c594e416b9a162d0466a553013827e3cfffa06db2e33
+  SKIP
+  SKIP
+  SKIP
+  SKIP
+  SKIP
+)
+
+prepare() {
+  cd $pkgname
+
+  git submodule init
+  git config submodule.subprojects/wlroots.update none
+  git submodule set-url subprojects/wf-config "$srcdir/wf-config"
+  git submodule set-url subprojects/wf-utils "$srcdir/wf-utils"
+  git submodule set-url subprojects/wf-touch "$srcdir/wf-touch"
+  git submodule set-url subprojects/wf-json "$srcdir/wf-json"
+  git submodule set-url subprojects/wlroots-vkfx "$srcdir/wlroots-vkfx"
+  git -c protocol.file.allow=always submodule update
+
+  sed -i 's|/usr/libexec/xdg-desktop-portal|/usr/lib/xdg-desktop-portal|' wayfire.ini
+}
+
+build() {
+  arch-meson $pkgname build
+  meson compile -C build
+}
+
+check() {
+  meson test -C build --print-errorlogs
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" $pkgname/wayfire.ini
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" $pkgname/LICENSE
+}
+
+# local fixes, one patch each, the faults they fix are in pkg.conf
+pkgrel+=.108
+depends+=(wlroots0.20-fifo-v1)
+source+=(preferred-scale-round-up.patch wayfire-fifo-v1.patch grid-keep-fullscreen.patch
+         xwayland-keep-scale-until-redraw.patch xwayland-one-scale.patch spawn-without-fork.patch
+         resize-wait-for-setup.patch hidden-cursor-keeps-request.patch
+         refused-buffer-keeps-drawing.patch drag-outlives-origin.patch resize-marks-resizing.patch
+         dnd-grab-ends-on-release.patch drag-follows-window.patch xwayland-root-cursor.patch
+         aux-render-target-color-transform.patch minimize-hint-other-output.patch
+         animate-empty-type-none.patch kde-appmenu-before-map.patch xdg-activation-name-client.patch
+         xdg-activation-before-map.patch)
+b2sums+=(8bcea1ae832d6fd413029bc43c10caac8620a57dae2f05143e35968cd533f8037c48f516d0f3cd1862a7f5cb3c079b5dcf579801c444453b4932ec4af83b66bd
+         cc164e3b5e4ccfe602ac45a5ed1c204974b6e24840c0a3115f44afc713ebf7b2da9328fe246f385b1cc221769ef24fb61992675379c39a65d21d87ed672a2dba
+         fe876fb48a5ccbc76ec6e5b86c96192e4a9d0ccf34b5b16bcc411bc935903e3e67a81ebe7d28d7022d62038a7f0181e0be381b6eab869ba766acdbffeefc2472
+         43927ffae7daf2fa3d3296f77dea3bdeee367c3ba0be8f4dbe20bbc3f8d725b6186bb2648c3e58eb4f53b797503212e9e0ccefb32b3c2cf12f4d111bf154f8b4
+         0486353a6cbc2191bfb76aca650220c6d07eca9b53734f9e039a8181963011deeb9519530b8a7897bcc64fc3bb601d90b3d5b61ce1e5d9e3d32fc8893402a4aa
+         6049c0d55039e530b3c5db08b110653699284d70e70e4aa3bbd21f27d483ff7d07af246aa7ec4fa8110582a2483b0256693cb1f831d8168db7ce211328c29358
+         8fa8deb120165e11fdb91c0e64c628bd41c1bcff4e7f678be97bde9102d74fd1277e850cb287a2b9b4e3335b06d7f500d94199f69cf4960870a101829419c6b4
+         5451fc5c8ad1c5c9a324809fac84bedafe2d526e7d2361ff5371a37aa3fe0b0684039e830d22f9db9d1f6a5f7251f88a7d06259abee684d40750d3dab36d6273
+         b83363943d1f3d9cfa3ff74be7f800614393c25706c533ca03d84cb7268c8db73b604153dc5f8855de93bf5b16ba2f058f7ee51d97fb2bb15f4be59da0ed7881
+         c3204ecd972290e93f2b4fc441eb3cb2eccf30d176efa70bc9acc316d0a4b659475676641b36ada9f0f1bea745b01080ad6452bb18ef7dffcec2d948b7f318c9
+         124bf56ec7966130af3be264410e8aa3d599ca780557abb9f61e41879a9cdcf1a28f4c0581eca0dc3f4a66d29be2ddb6fde0679e061c4bb3f9257e93b363b8af
+         5bd552dda3debed461fda6d3d2a9b1a7d05cf849e7d169344fec3b7cf8c4c297def9c727d06ea486b140dd138cff79aeb6cba70bf98361bb9b06a0e3bc4d0452
+         67a95740101185c51357e9bb4f2bd36b40684ea82533d6d3e9d0cd87fae92d483ecb235bbf99ac6e372961e044608bcce9dd33bada3a643d45347bd39854b99c
+         c0105567e81a52af5afe1c143f3fc3c21ce0103c3771053a0ee68cb940635060c93e870d009dfefb560fc3d3d5dcdef04f63bce19df7c3647775264f5a144515
+         9fabdf02e35d2dcbbdf06d5b768534b01714f8457348acc7ddb67687410841f44c268e00650bc427098e6eb10446ecf037ce8d250215f0e9159feadfe67a293d
+         311620effd30a48fbe3ecf917be30c579bc34a86f06df3af1d5612612fd741e0890ddb3580309a7ae4468745d530ba7aeae8ffc65266aa7da8e6d88bb4422d25
+         1ddf759bb16e5b039ec7e17458ef888edeca6860ae9755f8336e2c9f96cdeaa73baac52c287e28be71068ff15565fb16a73c9df4c901480382b073029d3e5354
+         e81f0eb8e19bb264a39d9cb9dd82a649f6d3a4ae002a59b08f2f5f20c7d58d7c00c372452f079f18577ac05dd304db5e55df4f605500815f6f23735c0b34e9bf
+         6d50595f4374c677aae82463e477b635759a6bfea1f2fb22f13c386d296fc470ba07e4fcd8185930c9822e72497809332bef65daf6335104dcca6ecb0e9a0ad6
+         66b69e8359d4fad0deb8a5da656fb94ae9976dbe096f24fd672b9ec34d7b9a4737d4e607750a1a4aa1969884883c73c1447eeb3142d9ac14a8eaba489c825051)
+eval "_orig_$(declare -f prepare)"
+prepare() {
+  _orig_prepare
+  cd "$srcdir/$pkgname"
+  patch -Np1 -i "$srcdir/preferred-scale-round-up.patch"
+  patch -Np1 -i "$srcdir/wayfire-fifo-v1.patch"
+  patch -Np1 -i "$srcdir/grid-keep-fullscreen.patch"
+  patch -Np1 -i "$srcdir/xwayland-keep-scale-until-redraw.patch"
+  patch -Np1 -i "$srcdir/xwayland-one-scale.patch"
+  patch -Np1 -i "$srcdir/spawn-without-fork.patch"
+  patch -Np1 -i "$srcdir/resize-wait-for-setup.patch"
+  patch -Np1 -i "$srcdir/hidden-cursor-keeps-request.patch"
+  patch -Np1 -i "$srcdir/refused-buffer-keeps-drawing.patch"
+  patch -Np1 -i "$srcdir/drag-outlives-origin.patch"
+  patch -Np1 -i "$srcdir/resize-marks-resizing.patch"
+  patch -Np1 -i "$srcdir/dnd-grab-ends-on-release.patch"
+  patch -Np1 -i "$srcdir/drag-follows-window.patch"
+  patch -Np1 -i "$srcdir/xwayland-root-cursor.patch"
+  patch -Np1 -i "$srcdir/aux-render-target-color-transform.patch"
+  patch -Np1 -i "$srcdir/minimize-hint-other-output.patch"
+  patch -Np1 -i "$srcdir/animate-empty-type-none.patch"
+  patch -Np1 -i "$srcdir/kde-appmenu-before-map.patch"
+  patch -Np1 -i "$srcdir/xdg-activation-name-client.patch"
+  patch -Np1 -i "$srcdir/xdg-activation-before-map.patch"
+}

@@ -1,0 +1,214 @@
+diff --git a/src/core/xdg-output-management.cpp b/src/core/xdg-output-management.cpp
+index 4c6aecf0..5bce856b 100644
+--- a/src/core/xdg-output-management.cpp
++++ b/src/core/xdg-output-management.cpp
+@@ -3,6 +3,7 @@
+ #include "xdg-output-management.hpp"
+ 
+ #include <optional>
++#include <cmath>
+ #include <algorithm>
+ #include <wayfire/output-layout.hpp>
+ #include <wayfire/core.hpp>
+@@ -107,6 +108,13 @@ xdg_output_manager_v1::xdg_output_manager_v1(wl_display *display, wf::output_lay
+ 
+ xdg_output_manager_v1::~xdg_output_manager_v1() = default;
+ 
++static float shared_xwayland_scale = 1.0;
++
++float xwayland_scale()
++{
++    return shared_xwayland_scale;
++}
++
+ void xdg_output_manager_v1::update_outputs()
+ {
+     auto& ol    = wf::get_core().output_layout;
+@@ -141,7 +149,19 @@ void xdg_output_manager_v1::update_outputs()
+ 
+     static wf::option_wrapper_t<bool> force_xwayland_scaling{"workarounds/force_xwayland_scaling"};
+ 
+-    int xwayland_location_x = 0;
++    float scale = 0.0;
++    for (auto& [output, state] : config)
++    {
++        if (state.source & OUTPUT_IMAGE_SOURCE_SELF)
++        {
++            scale = std::max(scale, float(state.scale));
++        }
++    }
++
++    scale = (force_xwayland_scaling && (scale > 0.0)) ? scale : 1.0;
++    bool xwayland_changed = (scale != shared_xwayland_scale);
++    shared_xwayland_scale = scale;
++
+     auto it = output_resources.begin();
+     while (it != output_resources.end())
+     {
+@@ -156,15 +176,17 @@ void xdg_output_manager_v1::update_outputs()
+             {
+                 int width, height;
+                 wlr_output_transformed_resolution(it->first, &width, &height);
++                const bool native = (it->first->scale == scale);
+                 wf::geometry_t xwayland_geometry = {
+-                    (double)xwayland_location_x,
+-                    0.0,
+-                    (double)width,
+-                    (double)height,
++                    std::round(geometry.x * scale),
++                    std::round(geometry.y * scale),
++                    native ? (double)width : std::round(geometry.width * scale),
++                    native ? (double)height : std::round(geometry.height * scale),
+                 };
+                 update_output(it->first, geometry, xwayland_geometry);
+-                xwayland_location_x += width;
+-                wo->get_data_safe<wf::xdg_output_xwayland_geometry>()->geometry = xwayland_geometry;
++                auto data = wo->get_data_safe<wf::xdg_output_xwayland_geometry>();
++                xwayland_changed |= (data->geometry != xwayland_geometry);
++                data->geometry    = xwayland_geometry;
+             } else
+             {
+                 update_output(it->first, geometry, geometry);
+@@ -174,6 +196,12 @@ void xdg_output_manager_v1::update_outputs()
+             ++it;
+         }
+     }
++
++    if (force_xwayland_scaling && xwayland_changed)
++    {
++        xwayland_geometry_changed_signal ev;
++        wf::get_core().emit(&ev);
++    }
+ }
+ 
+ void xdg_output_manager_v1::output_manager_bind(wl_client *wl_client, void *data,
+diff --git a/src/core/xdg-output-management.hpp b/src/core/xdg-output-management.hpp
+index 10d218b6..dfa07da6 100644
+--- a/src/core/xdg-output-management.hpp
++++ b/src/core/xdg-output-management.hpp
+@@ -16,6 +16,13 @@ class xdg_output_xwayland_geometry : public wf::custom_data_t
+     std::optional<wf::geometry_t> geometry;
+ };
+ 
++// forced xwayland scaling uses the largest output scale everywhere, so windows keep their size across outputs
++float xwayland_scale();
++
++// emitted on core when the scale or an output's place in xwayland changes
++struct xwayland_geometry_changed_signal
++{};
++
+ class xdg_output_manager_v1
+ {
+   public:
+diff --git a/src/view/xwayland.cpp b/src/view/xwayland.cpp
+index 9295de53..1575bbe8 100644
+--- a/src/view/xwayland.cpp
++++ b/src/view/xwayland.cpp
+@@ -10,6 +10,7 @@
+ #include "wayfire/unstable/wlr-view-events.hpp"
+ #include "wayfire/util.hpp"
+ #include "xwayland/xwayland-helpers.hpp"
++#include "core/xdg-output-management.hpp"
+ #include "xwayland/xwayland-view-base.hpp"
+ #include "xwayland/xwayland-unmanaged-view.hpp"
+ #include "xwayland/xwayland-toplevel-view.hpp"
+@@ -393,9 +394,7 @@ void wf::xwayland_adjust_cursor(wlr_surface *cursor_surface)
+ 
+             on_cursor_commit.set_callback([] (void*)
+             {
+-                auto& ol = wf::get_core().output_layout;
+-                auto wo  = ol->find_closest_output(wf::get_core().get_cursor_position());
+-                update_xwayland_cursor_surface_scale(last_cursor_surface, wo->handle->scale);
++                update_xwayland_cursor_surface_scale(last_cursor_surface, int32_t(wf::xwayland_scale()));
+             });
+ 
+             on_cursor_destroy.connect(&cursor_surface->events.destroy);
+diff --git a/src/view/xwayland/xwayland-helpers.cpp b/src/view/xwayland/xwayland-helpers.cpp
+index 7d6477ed..db49566a 100644
+--- a/src/view/xwayland/xwayland-helpers.cpp
++++ b/src/view/xwayland/xwayland-helpers.cpp
+@@ -100,7 +100,7 @@ wf::geometry_t wf::xw::calculate_wayfire_geometry(wf::output_t *ref_output, wf::
+     static wf::option_wrapper_t<bool> force_xwayland_scaling{"workarounds/force_xwayland_scaling"};
+     if (force_xwayland_scaling)
+     {
+-        geometry = geometry * (1.0 / ref_output->get_scale());
++        geometry = geometry * (1.0 / wf::xwayland_scale());
+     }
+ 
+     return geometry;
+diff --git a/src/view/xwayland/xwayland-toplevel-view.hpp b/src/view/xwayland/xwayland-toplevel-view.hpp
+index 82d25714..7b40c57b 100644
+--- a/src/view/xwayland/xwayland-toplevel-view.hpp
++++ b/src/view/xwayland/xwayland-toplevel-view.hpp
+@@ -16,6 +16,7 @@
+ #include <wayfire/workarea.hpp>
+ #include <wayfire/window-manager.hpp>
+ #include "xwayland-toplevel.hpp"
++#include "core/xdg-output-management.hpp"
+ #include <wayfire/txn/transaction-manager.hpp>
+ #include <wayfire/view-helpers.hpp>
+ #include "../toplevel-node.hpp"
+@@ -38,6 +39,12 @@ class wayfire_xwayland_view : public wf::toplevel_view_interface_t, public wayfi
+         toplevel->update_output(ev->output);
+     };
+ 
++    wf::signal::connection_t<wf::xwayland_geometry_changed_signal> on_xwayland_geometry_changed =
++        [=] (wf::xwayland_geometry_changed_signal*)
++    {
++        toplevel->update_output(get_output());
++    };
++
+     void handle_client_configure(wlr_xwayland_surface_configure_event *ev) override
+     {
+         wf::geometry_t configure_geometry = wf::from_integer_box(
+@@ -136,6 +143,7 @@ class wayfire_xwayland_view : public wf::toplevel_view_interface_t, public wayfi
+     {
+         this->toplevel = std::make_shared<wf::xw::xwayland_toplevel_t>(xw);
+         toplevel->connect(&on_toplevel_applied);
++        wf::get_core().connect(&on_xwayland_geometry_changed);
+         this->priv->toplevel = toplevel;
+ 
+         on_request_move.set_callback([&] (void*)
+diff --git a/src/view/xwayland/xwayland-toplevel.cpp b/src/view/xwayland/xwayland-toplevel.cpp
+index 213c6c13..eec0a74d 100644
+--- a/src/view/xwayland/xwayland-toplevel.cpp
++++ b/src/view/xwayland/xwayland-toplevel.cpp
+@@ -74,7 +74,7 @@ void wf::xw::xwayland_toplevel_t::update_output(wf::output_t *output)
+                 this->output_offset = {0, 0};
+             }
+ 
+-            this->output_scale = output->get_scale();
++            this->output_scale = wf::xwayland_scale();
+         } else
+         {
+             this->output_offset = wf::origin(output->get_layout_geometry());
+diff --git a/src/view/xwayland/xwayland-unmanaged-view.hpp b/src/view/xwayland/xwayland-unmanaged-view.hpp
+index 76e7f7ba..7d80e79b 100644
+--- a/src/view/xwayland/xwayland-unmanaged-view.hpp
++++ b/src/view/xwayland/xwayland-unmanaged-view.hpp
+@@ -8,6 +8,7 @@
+ #include "wayfire/util.hpp"
+ #include "wayfire/view.hpp"
+ #include "xwayland-view-base.hpp"
++#include "core/xdg-output-management.hpp"
+ #include <wayfire/render-manager.hpp>
+ #include <wayfire/scene-operations.hpp>
+ #include <wayfire/window-manager.hpp>
+@@ -120,7 +121,7 @@ class wayfire_unmanaged_xwayland_view : public wayfire_xwayland_view_internal_ba
+         surface_root_node->set_offset(offset);
+         if (main_surface && force_xwayland_scaling)
+         {
+-            main_surface->set_scale(wo ? wo->get_scale() : 1.0);
++            main_surface->set_scale(wo ? wf::xwayland_scale() : 1.0);
+         }
+ 
+         if (wo != get_output())
+@@ -173,7 +174,7 @@ class wayfire_unmanaged_xwayland_view : public wayfire_xwayland_view_internal_ba
+         do_map(surface, true, false);
+         if (main_surface && get_output() && force_xwayland_scaling)
+         {
+-            main_surface->set_scale(get_output()->get_scale());
++            main_surface->set_scale(wf::xwayland_scale());
+         }
+ 
+         /* We update the keyboard focus before emitting the map event, so that

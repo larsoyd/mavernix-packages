@@ -1,0 +1,17 @@
+--- a/Kvantum/style/Kvantum.cpp
++++ b/Kvantum/style/Kvantum.cpp
+@@ -15252,6 +15252,14 @@
+         const size_spec sspec = getSizeSpec("ItemView");
+         s = s.expandedTo(QSize(0, // minW doesn't have meaning here
+                                sspec.minH + (sspec.incrementH ? s.height() : 0)));
++        /* a delegate that measured the item itself, like that of KDE's file lists,
++           takes the same margins once more from inside the text rectangle */
++        if (contentsSize.isValid()
++            && (opt->decorationPosition == QStyleOptionViewItem::Left
++                || opt->decorationPosition == QStyleOptionViewItem::Right))
++        {
++          s.rwidth() += 2*pixelMetric(PM_FocusFrameHMargin, opt, widget);
++        }
+         return s;
+       }
+       return contentsSize;

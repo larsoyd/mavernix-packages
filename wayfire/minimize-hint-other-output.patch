@@ -1,0 +1,64 @@
+diff --git a/plugins/protocols/foreign-toplevel.cpp b/plugins/protocols/foreign-toplevel.cpp
+index 2fe7bf86..1361a0d2 100644
+--- a/plugins/protocols/foreign-toplevel.cpp
++++ b/plugins/protocols/foreign-toplevel.cpp
+@@ -209,15 +209,18 @@ class wayfire_foreign_toplevel
+     void handle_minimize_hint(wf::toplevel_view_interface_t *view, wf::view_interface_t *relative_to,
+         wlr_box hint)
+     {
+-        if (relative_to->get_output() != view->get_output())
+-        {
+-            LOGE("Minimize hint set to surface on a different output, " "problems might arise");
+-            /* TODO: translate coordinates in case minimize hint is on another output */
+-        }
+-
+         wf::pointf_t relative = relative_to->get_surface_root_node()->to_global({0, 0});
+         hint.x += relative.x;
+         hint.y += relative.y;
++        // the hint is relative to the surface's output, the view takes it relative to its own
++        if (relative_to->get_output() && view->get_output())
++        {
++            auto from = wf::origin(relative_to->get_output()->get_layout_geometry());
++            auto to   = wf::origin(view->get_output()->get_layout_geometry());
++            hint.x += from.x - to.x;
++            hint.y += from.y - to.y;
++        }
++
+         view->set_minimize_hint(hint);
+     }
+ };
+diff --git a/src/view/toplevel-view.cpp b/src/view/toplevel-view.cpp
+index 3c9bee52..12b557bf 100644
+--- a/src/view/toplevel-view.cpp
++++ b/src/view/toplevel-view.cpp
+@@ -284,13 +284,29 @@ void wf::toplevel_view_interface_t::set_activated(bool active)
+     this->emit(&ev);
+ }
+ 
++// the hint is kept in layout coordinates, so it stays right when the view changes outputs
+ wlr_box wf::toplevel_view_interface_t::get_minimize_hint()
+ {
+-    return this->priv->minimize_hint;
++    wlr_box hint = this->priv->minimize_hint;
++    if (get_output())
++    {
++        auto origin = wf::origin(get_output()->get_layout_geometry());
++        hint.x -= origin.x;
++        hint.y -= origin.y;
++    }
++
++    return hint;
+ }
+ 
+ void wf::toplevel_view_interface_t::set_minimize_hint(wlr_box hint)
+ {
++    if (get_output())
++    {
++        auto origin = wf::origin(get_output()->get_layout_geometry());
++        hint.x += origin.x;
++        hint.y += origin.y;
++    }
++
+     this->priv->minimize_hint = hint;
+ }
+ 

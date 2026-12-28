@@ -1,0 +1,780 @@
+diff --git a/Kvantum/style/Kvantum.cpp b/Kvantum/style/Kvantum.cpp
+index 7254b7e2..c85f042d 100644
+--- a/Kvantum/style/Kvantum.cpp
++++ b/Kvantum/style/Kvantum.cpp
+@@ -152,6 +152,40 @@ static inline QString getName(const QColor &col)
+   return colName;
+ }
+ 
++/* linear cross-fade of two semi-transparent layers without alpha double-exposure */
++template <typename PrevFn, typename NextFn>
++static void crossFadeLayer(QPainter *painter, const QRect &rect, int opacityPercent,
++                           PrevFn &&drawPrev, NextFn &&drawNext)
++{
++  if (opacityPercent <= 0)
++  {
++    drawPrev(painter);
++    return;
++  }
++  if (opacityPercent >= 100 || rect.isEmpty())
++  {
++    drawNext(painter);
++    return;
++  }
++  const qreal dpr = painter->device() ? painter->device()->devicePixelRatioF() : 1.0;
++  const int pw = qMax(1, qCeil(rect.width() * dpr));
++  const int ph = qMax(1, qCeil(rect.height() * dpr));
++  QImage buf(pw, ph, QImage::Format_ARGB32_Premultiplied);
++  buf.setDevicePixelRatio(dpr);
++  buf.fill(Qt::transparent);
++  QPainter bp(&buf);
++  bp.setRenderHints(painter->renderHints());
++  bp.translate(-rect.topLeft());
++  const qreal t = static_cast<qreal>(opacityPercent) / 100.0;
++  bp.setOpacity(1.0 - t);
++  drawPrev(&bp);
++  bp.setCompositionMode(QPainter::CompositionMode_Plus);
++  bp.setOpacity(t);
++  drawNext(&bp);
++  bp.end();
++  painter->drawImage(rect.topLeft(), buf);
++}
++
+ /* milliseconds on one clock for every moving part */
+ static qint64 movingClock()
+ {
+@@ -2647,27 +2681,42 @@ void Style::drawPrimitive(QStyle::PrimitiveElement element,
+               animationOpacity_ = 0;
+               opacityTimer_->start(ANIMATION_FRAME);
+             }
+-            if (animationOpacity_ < 100
+-                && (!autoraise || !prevState.startsWith(KL1("normal")) || drawRaised))
++            const bool hasPrev = !autoraise || !prevState.startsWith(KL1("normal")) || drawRaised;
++            if (hasPrev && animationOpacity_ < 100)
++            {
++              const QRect layerRect = r.adjusted(-fspec.expansion, -fspec.expansion, fspec.expansion, fspec.expansion);
++              crossFadeLayer(painter, layerRect, animationOpacity_,
++                [&](QPainter *p) {
++                  renderFrame(p,r,fspec,fspec.element+"-"+prevState,0,0,0,0,0,drawRaised);
++                  if (!fillWidgetInterior)
++                    renderInterior(p,r,fspec,ispec,ispec.element+"-"+prevState,drawRaised);
++                },
++                [&](QPainter *p) {
++                  renderFrame(p,r,fspec,fspec.element+"-"+status,0,0,0,0,0,drawRaised);
++                  if (!fillWidgetInterior)
++                    renderInterior(p,r,fspec,ispec,ispec.element+"-"+status,drawRaised);
++                });
++            }
++            else
+             {
+-              renderFrame(painter,r,fspec,fspec.element+"-"+prevState,0,0,0,0,0,drawRaised);
++              painter->save();
++              painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++              renderFrame(painter,r,fspec,fspec.element+"-"+status,0,0,0,0,0,drawRaised);
+               if (!fillWidgetInterior)
+-                renderInterior(painter,r,fspec,ispec,ispec.element+"-"+prevState,drawRaised);
++                renderInterior(painter,r,fspec,ispec,ispec.element+"-"+status,drawRaised);
++              painter->restore();
+             }
+-            painter->save();
+-            painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++            if (animationOpacity_ >= 100)
++              styleObject->setProperty("_kv_state", status);
+           }
+-          renderFrame(painter,r,fspec,fspec.element+"-"+status,0,0,0,0,0,drawRaised);
+-          if (!fillWidgetInterior)
+-            renderInterior(painter,r,fspec,ispec,ispec.element+"-"+status,drawRaised);
+-          if (animate)
++          else
+           {
+-            painter->restore();
+-            if (animationOpacity_ >= 100)
++            renderFrame(painter,r,fspec,fspec.element+"-"+status,0,0,0,0,0,drawRaised);
++            if (!fillWidgetInterior)
++              renderInterior(painter,r,fspec,ispec,ispec.element+"-"+status,drawRaised);
++            if (styleObject)
+               styleObject->setProperty("_kv_state", status);
+           }
+-          else if (styleObject)
+-            styleObject->setProperty("_kv_state", status);
+           if (fillWidgetInterior)
+             painter->fillRect(interiorRect(r,fspec),
+                               tb->palette().brush(status.contains(KL1("-inactive"))
+@@ -2861,6 +2910,7 @@ void Style::drawPrimitive(QStyle::PrimitiveElement element,
+             renderInterior(painter,opt->rect,fspec,ispec,ispec.element+"-focus");
+         }
+         else
++        if (tspec_.text_focus_ring <= 0)
+         {
+           QRect focusRect;
+           if (fspec.expansion > 0)
+@@ -2935,20 +2985,18 @@ void Style::drawPrimitive(QStyle::PrimitiveElement element,
+             animationOpacity_ = 0;
+             opacityTimer_->start(ANIMATION_FRAME);
+           }
+-          if (animationOpacity_ < 100)
+-            renderElement(painter, ispec.element+animationStartState, option->rect);
+-          painter->save();
+-          painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++          crossFadeLayer(painter, option->rect, animationOpacity_,
++            [&](QPainter *p) { renderElement(p, ispec.element+animationStartState, option->rect); },
++            [&](QPainter *p) { renderElement(p, prefix+ispec.element+suffix, option->rect); });
++          if (animationOpacity_ >= 100)
++            styleObject->setProperty("_kv_state", suffix);
+         }
+-        renderElement(painter, prefix+ispec.element+suffix, option->rect);
+-        if (animate)
++        else
+         {
+-          painter->restore();
+-          if (animationOpacity_ >= 100)
++          renderElement(painter, prefix+ispec.element+suffix, option->rect);
++          if (styleObject)
+             styleObject->setProperty("_kv_state", suffix);
+         }
+-        else if (styleObject)
+-          styleObject->setProperty("_kv_state", suffix);
+       }
+       else
+       {
+@@ -3070,20 +3118,18 @@ void Style::drawPrimitive(QStyle::PrimitiveElement element,
+             animationOpacity_ = 0;
+             opacityTimer_->start(ANIMATION_FRAME);
+           }
+-          if (animationOpacity_ < 100)
+-            renderElement(painter, ispec.element+animationStartState, option->rect);
+-          painter->save();
+-          painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++          crossFadeLayer(painter, option->rect, animationOpacity_,
++            [&](QPainter *p) { renderElement(p, ispec.element+animationStartState, option->rect); },
++            [&](QPainter *p) { renderElement(p, prefix+ispec.element+suffix, option->rect); });
++          if (animationOpacity_ >= 100)
++            styleObject->setProperty("_kv_state", suffix);
+         }
+-        renderElement(painter, prefix+ispec.element+suffix, option->rect);
+-        if (animate)
++        else
+         {
+-          painter->restore();
+-          if (animationOpacity_ >= 100)
++          renderElement(painter, prefix+ispec.element+suffix, option->rect);
++          if (styleObject)
+             styleObject->setProperty("_kv_state", suffix);
+         }
+-        else if (styleObject)
+-          styleObject->setProperty("_kv_state", suffix);
+       }
+       else
+       {
+@@ -3126,7 +3172,10 @@ void Style::drawPrimitive(QStyle::PrimitiveElement element,
+     case PE_FrameFocusRect : {
+       if (qstyleoption_cast<const QStyleOptionFocusRect*>(option)
+           /* this would be not only useless but also ugly */
+-          && !(widget && widget->inherits("QComboBoxListView")))
++          && !(widget && widget->inherits("QComboBoxListView"))
++          && !(tspec_.text_focus_ring > 0
++               && (qobject_cast<const QAbstractButton*>(widget)
++                   || qobject_cast<const QComboBox*>(widget))))
+       { // no interior
+         frame_spec fspec = getFrameSpec(KSL("Focus"));
+         fspec.expansion = 0;
+@@ -5816,29 +5865,52 @@ static inline void fitToolButtonText(const QStyleOptionToolButton *opt, QString
+   }
+ }
+ 
+-/* a ring outside the text field being typed in, drawn by a focus frame over its parent */
++/* a ring outside the focused field or keyboard-focused button, drawn by a focus frame over its parent */
+ void Style::followTextFocus(QWidget *now)
+ {
+-  if (textFocusRing_)
+-    textFocusRing_->deleteLater();
++  auto clearRing = [&]() {
++    if (textFocusRing_)
++    {
++      textFocusRing_->setWidget(nullptr);
++      textFocusRing_->hide();
++      textFocusRing_->deleteLater();
++      textFocusRing_.clear();
++    }
++  };
+   if (tspec_.text_focus_ring <= 0 || now == nullptr)
++  {
++    clearRing();
+     return;
++  }
+   QWidget *field = now;
+   if (QWidget *parent = field->parentWidget())
+   {
+     if (qobject_cast<QAbstractSpinBox*>(parent) || qobject_cast<QComboBox*>(parent))
+       field = parent;
+   }
+-  if (!qobject_cast<QLineEdit*>(field) && !qobject_cast<QAbstractSpinBox*>(field)
+-      && !(qobject_cast<QComboBox*>(field) && static_cast<QComboBox*>(field)->isEditable()))
++  const bool isText = qobject_cast<QLineEdit*>(field)
++                      || qobject_cast<QAbstractSpinBox*>(field)
++                      || (qobject_cast<QComboBox*>(field) && static_cast<QComboBox*>(field)->isEditable());
++  const bool isKeyControl = (qobject_cast<QAbstractButton*>(field) || qobject_cast<QComboBox*>(field))
++                            && field->property("_kv_key_focus").toBool();
++  if (!isText && !isKeyControl)
+   {
++    clearRing();
+     return;
+   }
+   if (field->isWindow() || hasParent(field, "QAbstractItemView"))
++  {
++    clearRing();
++    return;
++  }
++  if (textFocusRing_ && textFocusRing_->widget() == field)
+     return;
++  clearRing();
+   textFocusRing_ = new QFocusFrame(field);
+   textFocusRing_->installEventFilter(this);
+   textFocusRing_->setWidget(field);
++  if (field->inherits("QCheckBox") || field->inherits("QRadioButton"))
++    textFocusRing_->clearMask();
+ }
+ 
+ void Style::drawControl(QStyle::ControlElement element,
+@@ -5861,11 +5933,66 @@ void Style::drawControl(QStyle::ControlElement element,
+   {
+     if (tspec_.text_focus_ring > 0 && !isWidgetInactive(widget))
+     {
++      const QFocusFrame *ff = static_cast<const QFocusFrame*>(widget);
++      const QWidget *target = ff->widget();
++      const bool isCheckBox = target && target->inherits("QCheckBox");
++      const bool isRadio = target && target->inherits("QRadioButton");
++      const bool rounded = target && (qobject_cast<const QAbstractButton*>(target)
++                                      || (qobject_cast<const QComboBox*>(target)
++                                          && !static_cast<const QComboBox*>(target)->isEditable()));
+       frame_spec fspec;
+       default_frame_spec(fspec);
+       fspec.hasFrame = true;
+       fspec.left = fspec.right = fspec.top = fspec.bottom = tspec_.text_focus_ring;
+-      renderFrame(painter, option->rect, fspec, KSL("textfocusring-normal"));
++      if (rounded)
++      {
++        const int bands = tspec_.text_focus_ring;
++        QImage sample(bands * 2 + 2, bands * 2 + 2, QImage::Format_ARGB32_Premultiplied);
++        sample.fill(Qt::transparent);
++        {
++          QPainter sp(&sample);
++          renderFrame(&sp, sample.rect(), fspec, KSL("textfocusring-normal"));
++        }
++        QRect ringBounds = option->rect;
++        QRect clipOut;
++        if (isCheckBox || isRadio)
++        {
++          QStyleOptionButton bopt;
++          bopt.initFrom(target);
++          bopt.rect = target->rect();
++          QRect ind = subElementRect(isRadio ? SE_RadioButtonIndicator : SE_CheckBoxIndicator, &bopt, target);
++          if (!ind.isEmpty())
++          {
++            clipOut = ind.translated(bands, bands);
++            ringBounds = clipOut.adjusted(-bands, -bands, bands, bands);
++          }
++        }
++        painter->save();
++        if (!clipOut.isEmpty())
++          painter->setClipRegion(QRegion(option->rect).subtracted(QRegion(clipOut)));
++        painter->setRenderHint(QPainter::Antialiasing, true);
++        painter->setBrush(Qt::NoBrush);
++        for (int i = 0; i < bands; ++i)
++        {
++          const QColor col = sample.pixelColor(sample.width() / 2, i);
++          if (col.alpha() == 0)
++            continue;
++          const qreal inset = i + 0.5;
++          const QRectF bandRect = QRectF(ringBounds).adjusted(inset, inset, -inset, -inset);
++          painter->setPen(QPen(col, 1.0));
++          if (isRadio)
++            painter->drawEllipse(bandRect);
++          else
++          {
++            const qreal baseR = isCheckBox ? 2.5 : 3.5;
++            const qreal radius = baseR + (bands - 1 - i);
++            painter->drawRoundedRect(bandRect, radius, radius);
++          }
++        }
++        painter->restore();
++      }
++      else
++        renderFrame(painter, option->rect, fspec, KSL("textfocusring-normal"));
+     }
+     return;
+   }
+@@ -6740,7 +6867,7 @@ void Style::drawControl(QStyle::ControlElement element,
+             if (ispec.hasFocusInterior)
+               renderInterior(painter,fRect,fspec,ispec,ispec.element+"-focus");
+           }
+-          else
++          else if (tspec_.text_focus_ring <= 0)
+           {
+             QRect focusRect = subElementRect(isRadio ? SE_RadioButtonFocusRect
+                                                      : SE_CheckBoxFocusRect, opt, widget);
+@@ -10252,6 +10379,33 @@ void Style::drawControl(QStyle::ControlElement element,
+           }
+           if (!(opt->features & QStyleOptionButton::Flat) || !status.startsWith(KL1("normal")))
+           {
++            const bool hasPrev = !(opt->features & QStyleOptionButton::Flat)
++                                 || !prevState.startsWith(KL1("normal"));
++            auto drawButtonNext = [&](QPainter *p) {
++              if (!fillWidgetInterior)
++              {
++                if ((option->state & State_Enabled)
++                    && widget == nullptr
++                    && enoughContrast(option->palette.color(QPalette::ButtonText),
++                                      standardPalette().color(QPalette::ButtonText)))
++                { // QML colorized button
++                  frame_spec qf = fspec;
++                  qf.left = qMin(qf.left,3);
++                  qf.right = qMin(qf.right,3);
++                  qf.top = qMin(qf.top,3);
++                  qf.bottom = qMin(qf.bottom,3);
++                  if (hasExpandedBorder(qf))
++                    qf.expansion = 0;
++                  else
++                    qf.expansion = qMin(qf.expansion, LIMITED_EXPANSION);
++                  p->fillRect(interiorRect(option->rect,qf),
++                              option->palette.brush(QPalette::Active, QPalette::Button));
++                }
++                else
++                  renderInterior(p,option->rect,fspec,ispec,ispec.element+"-"+status);
++              }
++              renderFrame(p,option->rect,fspec,fspec.element+"-"+status);
++            };
+             if (animate)
+             {
+               if (!opacityTimer_->isActive())
+@@ -10259,47 +10413,34 @@ void Style::drawControl(QStyle::ControlElement element,
+                 animationOpacity_ = 0;
+                 opacityTimer_->start(ANIMATION_FRAME);
+               }
+-              if (animationOpacity_ < 100
+-                  && (!(opt->features & QStyleOptionButton::Flat)
+-                      || !prevState.startsWith(KL1("normal"))))
++              if (hasPrev && animationOpacity_ < 100)
+               {
+-                renderFrame(painter,option->rect,fspec,fspec.element+"-"+prevState);
+-                if (!fillWidgetInterior)
+-                  renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-"+prevState);
+-              }
+-              painter->save();
+-              painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
+-            }
+-            if (!fillWidgetInterior)
+-            {
+-              if ((option->state & State_Enabled)
+-                  && widget == nullptr
+-                  && enoughContrast(option->palette.color(QPalette::ButtonText),
+-                                    standardPalette().color(QPalette::ButtonText)))
+-              { // QML colorized button
+-                fspec.left = qMin(fspec.left,3);
+-                fspec.right = qMin(fspec.right,3);
+-                fspec.top = qMin(fspec.top,3);
+-                fspec.bottom = qMin(fspec.bottom,3);
+-                if (hasExpandedBorder(fspec))
+-                  fspec.expansion = 0;
+-                else
+-                  fspec.expansion = qMin(fspec.expansion, LIMITED_EXPANSION);
+-                painter->fillRect(interiorRect(option->rect,fspec),
+-                                  option->palette.brush(QPalette::Active, QPalette::Button));
++                const QRect layerRect = option->rect.adjusted(-fspec.expansion, -fspec.expansion,
++                                                              fspec.expansion, fspec.expansion);
++                crossFadeLayer(painter, layerRect, animationOpacity_,
++                  [&](QPainter *p) {
++                    if (!fillWidgetInterior)
++                      renderInterior(p,option->rect,fspec,ispec,ispec.element+"-"+prevState);
++                    renderFrame(p,option->rect,fspec,fspec.element+"-"+prevState);
++                  },
++                  drawButtonNext);
+               }
+               else
+-                renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-"+status);
++              {
++                painter->save();
++                painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++                drawButtonNext(painter);
++                painter->restore();
++              }
++              if (animationOpacity_ >= 100)
++                styleObject->setProperty("_kv_state", status);
+             }
+-            renderFrame(painter,option->rect,fspec,fspec.element+"-"+status);
+-            if (animate)
++            else
+             {
+-              painter->restore();
+-              if (animationOpacity_ >= 100)
++              drawButtonNext(painter);
++              if (styleObject)
+                 styleObject->setProperty("_kv_state", status);
+             }
+-            else if (styleObject)
+-              styleObject->setProperty("_kv_state", status);
+             if (fillWidgetInterior) // widget isn't null
+               painter->fillRect(interiorRect(option->rect,fspec),
+                                 widget->palette().brush(status.contains(KL1("-inactive"))
+@@ -10418,6 +10559,7 @@ void Style::drawControl(QStyle::ControlElement element,
+               renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-focus");
+           }
+           else
++          if (tspec_.text_focus_ring <= 0)
+           {
+             QRect focusRect;
+             if (fspec.expansion > 0)
+@@ -10881,7 +11023,7 @@ void Style::drawControl(QStyle::ControlElement element,
+               fspec.top = fspec.bottom = 0;
+             }
+             /* draw the focus rect around the arrow */
+-            if (opt->state & State_HasFocus)
++            if ((opt->state & State_HasFocus) && tspec_.text_focus_ring <= 0)
+             {
+               QRect focusRect = alignedRect(option->direction,
+                                             iAlignment,
+@@ -12120,6 +12262,7 @@ void Style::drawComplexControl(QStyle::ComplexControl control,
+                   renderInterior(painter,r,fspec,ispec,ispec.element+"-focus");
+               }
+               else
++              if (tspec_.text_focus_ring <= 0)
+               {
+                 QRect focusRect;
+                 if (fspec.expansion > 0)
+diff --git a/Kvantum/style/eventFiltering.cpp b/Kvantum/style/eventFiltering.cpp
+index ce4d9e2a..1fa313a7 100644
+--- a/Kvantum/style/eventFiltering.cpp
++++ b/Kvantum/style/eventFiltering.cpp
+@@ -147,11 +147,15 @@ static inline bool isAnimatedScrollArea(QWidget *w)
+ bool Style::eventFilter(QObject *o, QEvent *e)
+ {
+   QWidget *w = qobject_cast<QWidget*>(o);
+-  if (w && qobject_cast<QFocusFrame*>(o)
+-      && (e->type() == QEvent::WindowActivate || e->type() == QEvent::WindowDeactivate
+-          || e->type() == QEvent::ActivationChange))
+-  { // the ring goes when the window goes behind another
+-    w->update();
++  if (QFocusFrame *ff = qobject_cast<QFocusFrame*>(o))
++  {
++    if (e->type() == QEvent::WindowActivate || e->type() == QEvent::WindowDeactivate
++        || e->type() == QEvent::ActivationChange)
++      ff->update();
++    else if ((e->type() == QEvent::Resize || e->type() == QEvent::Move || e->type() == QEvent::Show)
++             && ff->widget()
++             && (ff->widget()->inherits("QCheckBox") || ff->widget()->inherits("QRadioButton")))
++      ff->clearMask();
+   }
+ 
+   switch (e->type()) {
+@@ -570,6 +574,17 @@ bool Style::eventFilter(QObject *o, QEvent *e)
+     break;
+ 
+   case QEvent::FocusIn:
++    if (w && tspec_.text_focus_ring > 0
++        && (qobject_cast<QAbstractButton*>(o) || qobject_cast<QComboBox*>(o)))
++    {
++      const QFocusEvent *fe = static_cast<QFocusEvent*>(e);
++      const Qt::FocusReason reason = fe ? fe->reason() : Qt::OtherFocusReason;
++      const bool keyFocus = (reason == Qt::TabFocusReason
++                             || reason == Qt::BacktabFocusReason
++                             || reason == Qt::ShortcutFocusReason);
++      w->setProperty("_kv_key_focus", keyFocus);
++      followTextFocus(w);
++    }
+     if (w && w->isEnabled() && tspec_.animate_states)
+     {
+       if (qobject_cast<QComboBox*>(o)
+@@ -649,6 +664,8 @@ bool Style::eventFilter(QObject *o, QEvent *e)
+     break;
+ 
+   case QEvent::FocusOut:
++    if (w && w->property("_kv_key_focus").toBool())
++      w->setProperty("_kv_key_focus", false);
+     if (w && w->isEnabled() && tspec_.animate_states)
+     {
+       QWidget *popup = QApplication::activePopupWidget();
+diff --git a/Kvantum/style/polishing.cpp b/Kvantum/style/polishing.cpp
+index 25d43bbd..6a5a41f5 100644
+--- a/Kvantum/style/polishing.cpp
++++ b/Kvantum/style/polishing.cpp
+@@ -618,7 +618,7 @@ void Style::polish(QWidget *widget)
+   {
+     widget->setAttribute(Qt::WA_Hover, true);
+     bool filterInstalled(false);
+-    if (tspec_.animate_states)
++    if (tspec_.animate_states || tspec_.text_focus_ring > 0)
+     {
+       widget->installEventFilter(this);
+       filterInstalled = true;
+@@ -765,7 +765,7 @@ void Style::polish(QWidget *widget)
+   }
+   else if (qobject_cast<QCommandLinkButton*>(widget))
+     widget->installEventFilter(this); // to paint it
+-  else if ((tspec_.animate_states &&
++  else if (((tspec_.animate_states || tspec_.text_focus_ring > 0) &&
+             (qobject_cast<QPushButton*>(widget)
+              || (qobject_cast<QToolButton*>(widget)
+                  && !qobject_cast<QLineEdit*>(pw)) // exclude line-edit clear buttons
+diff --git a/Kvantum/style/qt5/Kvantum5.cpp b/Kvantum/style/qt5/Kvantum5.cpp
+index 0d3984dc..9a3495d0 100644
+--- a/Kvantum/style/qt5/Kvantum5.cpp
++++ b/Kvantum/style/qt5/Kvantum5.cpp
+@@ -147,6 +147,40 @@ static inline QString getName(const QColor &col)
+   return colName;
+ }
+ 
++/* linear cross-fade of two semi-transparent layers without alpha double-exposure */
++template <typename PrevFn, typename NextFn>
++static void crossFadeLayer(QPainter *painter, const QRect &rect, int opacityPercent,
++                           PrevFn &&drawPrev, NextFn &&drawNext)
++{
++  if (opacityPercent <= 0)
++  {
++    drawPrev(painter);
++    return;
++  }
++  if (opacityPercent >= 100 || rect.isEmpty())
++  {
++    drawNext(painter);
++    return;
++  }
++  const qreal dpr = painter->device() ? painter->device()->devicePixelRatioF() : 1.0;
++  const int pw = qMax(1, qCeil(rect.width() * dpr));
++  const int ph = qMax(1, qCeil(rect.height() * dpr));
++  QImage buf(pw, ph, QImage::Format_ARGB32_Premultiplied);
++  buf.setDevicePixelRatio(dpr);
++  buf.fill(Qt::transparent);
++  QPainter bp(&buf);
++  bp.setRenderHints(painter->renderHints());
++  bp.translate(-rect.topLeft());
++  const qreal t = static_cast<qreal>(opacityPercent) / 100.0;
++  bp.setOpacity(1.0 - t);
++  drawPrev(&bp);
++  bp.setCompositionMode(QPainter::CompositionMode_Plus);
++  bp.setOpacity(t);
++  drawNext(&bp);
++  bp.end();
++  painter->drawImage(rect.topLeft(), buf);
++}
++
+ Style::Style(bool useDark) : QCommonStyle()
+ {
+   opacityTimer_ = opacityTimerOut_ = nullptr;
+@@ -2482,27 +2516,42 @@ void Style::drawPrimitive(QStyle::PrimitiveElement element,
+               animationOpacity_ = 0;
+               opacityTimer_->start(ANIMATION_FRAME);
+             }
+-            if (animationOpacity_ < 100
+-                && (!autoraise || !prevState.startsWith(QLatin1String("normal")) || drawRaised))
++            const bool hasPrev = !autoraise || !prevState.startsWith(QLatin1String("normal")) || drawRaised;
++            if (hasPrev && animationOpacity_ < 100)
++            {
++              const QRect layerRect = r.adjusted(-fspec.expansion, -fspec.expansion, fspec.expansion, fspec.expansion);
++              crossFadeLayer(painter, layerRect, animationOpacity_,
++                [&](QPainter *p) {
++                  renderFrame(p,r,fspec,fspec.element+"-"+prevState,0,0,0,0,0,drawRaised);
++                  if (!fillWidgetInterior)
++                    renderInterior(p,r,fspec,ispec,ispec.element+"-"+prevState,drawRaised);
++                },
++                [&](QPainter *p) {
++                  renderFrame(p,r,fspec,fspec.element+"-"+status,0,0,0,0,0,drawRaised);
++                  if (!fillWidgetInterior)
++                    renderInterior(p,r,fspec,ispec,ispec.element+"-"+status,drawRaised);
++                });
++            }
++            else
+             {
+-              renderFrame(painter,r,fspec,fspec.element+"-"+prevState,0,0,0,0,0,drawRaised);
++              painter->save();
++              painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++              renderFrame(painter,r,fspec,fspec.element+"-"+status,0,0,0,0,0,drawRaised);
+               if (!fillWidgetInterior)
+-                renderInterior(painter,r,fspec,ispec,ispec.element+"-"+prevState,drawRaised);
++                renderInterior(painter,r,fspec,ispec,ispec.element+"-"+status,drawRaised);
++              painter->restore();
+             }
+-            painter->save();
+-            painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++            if (animationOpacity_ >= 100)
++              styleObject->setProperty("_kv_state", status);
+           }
+-          renderFrame(painter,r,fspec,fspec.element+"-"+status,0,0,0,0,0,drawRaised);
+-          if (!fillWidgetInterior)
+-            renderInterior(painter,r,fspec,ispec,ispec.element+"-"+status,drawRaised);
+-          if (animate)
++          else
+           {
+-            painter->restore();
+-            if (animationOpacity_ >= 100)
++            renderFrame(painter,r,fspec,fspec.element+"-"+status,0,0,0,0,0,drawRaised);
++            if (!fillWidgetInterior)
++              renderInterior(painter,r,fspec,ispec,ispec.element+"-"+status,drawRaised);
++            if (styleObject)
+               styleObject->setProperty("_kv_state", status);
+           }
+-          else if (styleObject)
+-            styleObject->setProperty("_kv_state", status);
+           if (fillWidgetInterior)
+             painter->fillRect(interiorRect(r,fspec),
+                               tb->palette().brush(status.contains(QLatin1String("-inactive"))
+@@ -2770,20 +2819,18 @@ void Style::drawPrimitive(QStyle::PrimitiveElement element,
+             animationOpacity_ = 0;
+             opacityTimer_->start(ANIMATION_FRAME);
+           }
+-          if (animationOpacity_ < 100)
+-            renderElement(painter, ispec.element+animationStartState, option->rect);
+-          painter->save();
+-          painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++          crossFadeLayer(painter, option->rect, animationOpacity_,
++            [&](QPainter *p) { renderElement(p, ispec.element+animationStartState, option->rect); },
++            [&](QPainter *p) { renderElement(p, prefix+ispec.element+suffix, option->rect); });
++          if (animationOpacity_ >= 100)
++            styleObject->setProperty("_kv_state", suffix);
+         }
+-        renderElement(painter, prefix+ispec.element+suffix, option->rect);
+-        if (animate)
++        else
+         {
+-          painter->restore();
+-          if (animationOpacity_ >= 100)
++          renderElement(painter, prefix+ispec.element+suffix, option->rect);
++          if (styleObject)
+             styleObject->setProperty("_kv_state", suffix);
+         }
+-        else if (styleObject)
+-          styleObject->setProperty("_kv_state", suffix);
+       }
+       else
+       {
+@@ -2905,20 +2952,18 @@ void Style::drawPrimitive(QStyle::PrimitiveElement element,
+             animationOpacity_ = 0;
+             opacityTimer_->start(ANIMATION_FRAME);
+           }
+-          if (animationOpacity_ < 100)
+-            renderElement(painter, ispec.element+animationStartState, option->rect);
+-          painter->save();
+-          painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++          crossFadeLayer(painter, option->rect, animationOpacity_,
++            [&](QPainter *p) { renderElement(p, ispec.element+animationStartState, option->rect); },
++            [&](QPainter *p) { renderElement(p, prefix+ispec.element+suffix, option->rect); });
++          if (animationOpacity_ >= 100)
++            styleObject->setProperty("_kv_state", suffix);
+         }
+-        renderElement(painter, prefix+ispec.element+suffix, option->rect);
+-        if (animate)
++        else
+         {
+-          painter->restore();
+-          if (animationOpacity_ >= 100)
++          renderElement(painter, prefix+ispec.element+suffix, option->rect);
++          if (styleObject)
+             styleObject->setProperty("_kv_state", suffix);
+         }
+-        else if (styleObject)
+-          styleObject->setProperty("_kv_state", suffix);
+       }
+       else
+       {
+@@ -9963,6 +10008,33 @@ void Style::drawControl(QStyle::ControlElement element,
+           }
+           if (!(opt->features & QStyleOptionButton::Flat) || !status.startsWith(QLatin1String("normal")))
+           {
++            const bool hasPrev = !(opt->features & QStyleOptionButton::Flat)
++                                 || !prevState.startsWith(QLatin1String("normal"));
++            auto drawButtonNext = [&](QPainter *p) {
++              if (!fillWidgetInterior)
++              {
++                if ((option->state & State_Enabled)
++                    && widget == nullptr
++                    && enoughContrast(option->palette.color(QPalette::ButtonText),
++                                      standardPalette().color(QPalette::ButtonText)))
++                { // QML colorized button
++                  frame_spec qf = fspec;
++                  qf.left = qMin(qf.left,3);
++                  qf.right = qMin(qf.right,3);
++                  qf.top = qMin(qf.top,3);
++                  qf.bottom = qMin(qf.bottom,3);
++                  if (hasExpandedBorder(qf))
++                    qf.expansion = 0;
++                  else
++                    qf.expansion = qMin(qf.expansion, LIMITED_EXPANSION);
++                  p->fillRect(interiorRect(option->rect,qf),
++                              option->palette.brush(QPalette::Active, QPalette::Button));
++                }
++                else
++                  renderInterior(p,option->rect,fspec,ispec,ispec.element+"-"+status);
++              }
++              renderFrame(p,option->rect,fspec,fspec.element+"-"+status);
++            };
+             if (animate)
+             {
+               if (!opacityTimer_->isActive())
+@@ -9970,47 +10042,34 @@ void Style::drawControl(QStyle::ControlElement element,
+                 animationOpacity_ = 0;
+                 opacityTimer_->start(ANIMATION_FRAME);
+               }
+-              if (animationOpacity_ < 100
+-                  && (!(opt->features & QStyleOptionButton::Flat)
+-                      || !prevState.startsWith(QLatin1String("normal"))))
++              if (hasPrev && animationOpacity_ < 100)
+               {
+-                renderFrame(painter,option->rect,fspec,fspec.element+"-"+prevState);
+-                if (!fillWidgetInterior)
+-                  renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-"+prevState);
+-              }
+-              painter->save();
+-              painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
+-            }
+-            if (!fillWidgetInterior)
+-            {
+-              if ((option->state & State_Enabled)
+-                  && widget == nullptr
+-                  && enoughContrast(option->palette.color(QPalette::ButtonText),
+-                                    standardPalette().color(QPalette::ButtonText)))
+-              { // QML colorized button
+-                fspec.left = qMin(fspec.left,3);
+-                fspec.right = qMin(fspec.right,3);
+-                fspec.top = qMin(fspec.top,3);
+-                fspec.bottom = qMin(fspec.bottom,3);
+-                if (hasExpandedBorder(fspec))
+-                  fspec.expansion = 0;
+-                else
+-                  fspec.expansion = qMin(fspec.expansion, LIMITED_EXPANSION);
+-                painter->fillRect(interiorRect(option->rect,fspec),
+-                                  option->palette.brush(QPalette::Active, QPalette::Button));
++                const QRect layerRect = option->rect.adjusted(-fspec.expansion, -fspec.expansion,
++                                                              fspec.expansion, fspec.expansion);
++                crossFadeLayer(painter, layerRect, animationOpacity_,
++                  [&](QPainter *p) {
++                    if (!fillWidgetInterior)
++                      renderInterior(p,option->rect,fspec,ispec,ispec.element+"-"+prevState);
++                    renderFrame(p,option->rect,fspec,fspec.element+"-"+prevState);
++                  },
++                  drawButtonNext);
+               }
+               else
+-                renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-"+status);
++              {
++                painter->save();
++                painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
++                drawButtonNext(painter);
++                painter->restore();
++              }
++              if (animationOpacity_ >= 100)
++                styleObject->setProperty("_kv_state", status);
+             }
+-            renderFrame(painter,option->rect,fspec,fspec.element+"-"+status);
+-            if (animate)
++            else
+             {
+-              painter->restore();
+-              if (animationOpacity_ >= 100)
++              drawButtonNext(painter);
++              if (styleObject)
+                 styleObject->setProperty("_kv_state", status);
+             }
+-            else if (styleObject)
+-              styleObject->setProperty("_kv_state", status);
+             if (fillWidgetInterior) // widget isn't null
+               painter->fillRect(interiorRect(option->rect,fspec),
+                                 widget->palette().brush(status.contains(QLatin1String("-inactive"))

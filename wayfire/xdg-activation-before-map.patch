@@ -1,0 +1,15 @@
+--- a/plugins/protocols/xdg-activation.cpp
++++ b/plugins/protocols/xdg-activation.cpp
+@@ -92,6 +92,12 @@
+                 return;
+             }
+ 
++            // a view that asks before its first frame is focused when it maps
++            if (!toplevel->is_mapped())
++            {
++                return;
++            }
++
+             LOGD("Activating view");
+             wf::get_core().default_wm->focus_request(toplevel);
+         });

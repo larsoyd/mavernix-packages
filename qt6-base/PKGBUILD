@@ -1,0 +1,222 @@
+# Maintainer: Antonio Rojas <arojas@archlinux.org>
+# Maintainer: Felix Yan <felixonmars@archlinux.org>
+# Contributor: Andrea Scarpino <andrea@archlinux.org>
+
+pkgbase=qt6-base
+pkgname=(qt6-base
+         qt6-xcb-private-headers)
+_pkgver=6.12.1
+pkgver=${_pkgver/-/}
+pkgrel=2
+arch=(x86_64)
+url='https://www.qt.io'
+license=(
+  GPL-3.0-only
+  LGPL-3.0-only
+  LicenseRef-Qt-Commercial
+  Qt-GPL-exception-1.0
+)
+pkgdesc='A cross-platform application and UI framework'
+depends=(
+  brotli
+  dbus
+  double-conversion
+  fontconfig
+  freetype2
+  glib2
+  glibc
+  harfbuzz
+  icu
+  krb5
+  libb2
+  libcups
+  libdrm
+  libgcc
+  libgl
+  libice
+  libinput
+  libjpeg-turbo
+  libpng
+  libproxy
+  libsm
+  libstdc++
+  liburing
+  libx11
+  libxcb
+  libxkbcommon
+  libxkbcommon-x11
+  md4c
+  mesa
+  mtdev
+  openssl
+  pcre2
+  shared-mime-info
+  sqlite
+  systemd-libs
+  tslib
+  wayland
+  xcb-util-cursor
+  xcb-util-image
+  xcb-util-keysyms
+  xcb-util-renderutil
+  xcb-util-wm
+  xdg-utils
+  zlib
+  zstd
+)
+makedepends=(
+  alsa-lib
+  cmake
+  cups
+  git
+  gst-plugins-base-libs
+  gtk3
+  jemalloc
+  libfbclient
+  libpulse
+  mariadb-libs
+  ninja
+  postgresql
+  renderdoc
+  unixodbc
+  vulkan-headers
+  xmlstarlet
+)
+optdepends=(
+  'gdk-pixbuf2: GTK platform plugin'
+  'gtk3: GTK platform plugin'
+  'libfbclient: Firebird/iBase driver'
+  'mariadb-libs: MariaDB driver'
+  'pango: GTK platform plugin'
+  'perl: for syncqt'
+  'postgresql-libs: PostgreSQL driver'
+  'unixodbc: ODBC driver'
+)
+groups=(qt6)
+_pkgfn=${pkgbase/6-/}
+source=(
+  git+https://code.qt.io/qt/$_pkgfn#tag=v$_pkgver
+  qt6-base-cflags.patch
+  qt6-base-nostrip.patch
+)
+sha256sums=('57fc6f9184ada8a5b635f5c7d6bd481dcb302b20fc2f60629f75ef66c9b0e7fc'
+            '5411edbe215c24b30448fac69bd0ba7c882f545e8cf05027b2b6e2227abc5e78'
+            '4b93f6a79039e676a56f9d6990a324a64a36f143916065973ded89adc621e094')
+
+prepare() {
+  patch -d $_pkgfn -p1 < qt6-base-cflags.patch # Use system CFLAGS
+  patch -d $_pkgfn -p1 < qt6-base-nostrip.patch # Don't strip binaries with qmake
+
+  git -C $_pkgfn cherry-pick -n 11155d6187f823c091e67d388bf049401069aef0 # Fix qwidgetlinecontrol regression
+}
+
+build() {
+  # Set no_direct_extern_access based on architecture
+  if [[ $CARCH == "aarch64" || $CARCH == "riscv64" ]]; then
+    _no_direct_extern_access=OFF
+  else
+    _no_direct_extern_access=ON
+  fi
+
+  cmake -B build -S $_pkgfn -G Ninja \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DINSTALL_BINDIR=lib/qt6/bin \
+    -DINSTALL_PUBLICBINDIR=bin \
+    -DINSTALL_LIBEXECDIR=lib/qt6 \
+    -DINSTALL_DOCDIR=share/doc/qt6 \
+    -DINSTALL_ARCHDATADIR=lib/qt6 \
+    -DINSTALL_DATADIR=share/qt6 \
+    -DINSTALL_INCLUDEDIR=include/qt6 \
+    -DINSTALL_MKSPECSDIR=lib/qt6/mkspecs \
+    -DINSTALL_EXAMPLESDIR=share/doc/qt6/examples \
+    -DFEATURE_journald=ON \
+    -DFEATURE_libproxy=ON \
+    -DFEATURE_openssl_linked=ON \
+    -DFEATURE_system_sqlite=ON \
+    -DFEATURE_system_xcb_xinput=ON \
+    -DFEATURE_no_direct_extern_access=$_no_direct_extern_access \
+    -DFEATURE_mimetype_database=OFF \
+    -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+    -DCMAKE_MESSAGE_LOG_LEVEL=STATUS
+  cmake --build build
+}
+
+package_qt6-base() {
+  pkgdesc='A cross-platform application and UI framework'
+  depends+=(qt6-translations)
+  DESTDIR="$pkgdir" cmake --install build
+
+  install -Dm644 $_pkgfn/LICENSES/* -t "$pkgdir"/usr/share/licenses/$pkgbase
+}
+
+package_qt6-xcb-private-headers() {
+  pkgdesc='Private headers for Qt6 Xcb'
+
+  depends=("qt6-base=$pkgver")
+  optdepends=()
+  groups=()
+
+  cd $_pkgfn
+  install -d -m755 "$pkgdir"/usr/include/qt6xcb-private/gl_integrations
+  cp -r src/plugins/platforms/xcb/*.h "$pkgdir"/usr/include/qt6xcb-private/
+  cp -r src/plugins/platforms/xcb/gl_integrations/*.h "$pkgdir"/usr/include/qt6xcb-private/gl_integrations/
+}
+
+# local 4 ms animation and timeline steps, notifier spin fix, side bar selection, drag hot spot
+# and painted windows drawn in the pixels of a screen scaled below 1, with shrunk pictures smoothed
+pkgrel+=.9
+source+=(qt6-base-lowtimer.patch qt6-base-notifier-spin.patch qt6-base-notifier-trace.patch qt6-base-window-selection.patch qt6-base-drag-hotspot.patch
+         qt6-base-timeline-interval.patch qt6-base-timeline-test.cpp qt6-base-scale-below-one.patch
+         qt6-base-smooth-shrink.patch qt6-base-shrink-test.cpp)
+sha256sums+=('425e9efc4b456e8edffae6dbf8eb6e8ff9d8e00e1bc66af105b69e7855ffbe04'
+             'e8a2cfb4ad2f8724c3c6dccc9a2a568cb358fc59631b21fe96a392febcb9656f'
+             '1e91b09adb743772d2148abe50aee99c1c0e3fd9cfe7015499cf01f271c7bebe'
+             '096011674bdba63178a473988847987ad83d4d40a3775378d549fb1f7c5dd264'
+             'e8b37cc3066a4606712cf3b63ae81bdbddd12bdb814a76b21580e62ad7275680'
+             '36376945b7ce057cb2d4dfd673bfdf97779327a9054310e0487ec7a66366bfbf'
+             'c182372bef11517e682e9585b851bde34be2edbb07baf77a72775adbb86737cc'
+             '5335fe4f05f022895ebbd3958236140b252539773b605a0d12e82df33951af7e'
+             'e302b77de98d9c727e046601d1983ae152ee6db8dd5665a69a5049acbee265f4'
+             '581c87cb17d017148e4d6b23fe346373af8d78dfc3277503b53d1c779aab6248')
+eval "_arch_$(declare -f prepare)"
+prepare() {
+  _arch_prepare
+  patch -d $_pkgfn -p1 < qt6-base-lowtimer.patch
+  patch -d $_pkgfn -p1 < qt6-base-notifier-spin.patch
+  patch -d $_pkgfn -p1 < qt6-base-notifier-trace.patch
+  patch -d $_pkgfn -p1 < qt6-base-window-selection.patch
+  patch -d $_pkgfn -p1 < qt6-base-drag-hotspot.patch
+  patch -d $_pkgfn -p1 < qt6-base-timeline-interval.patch
+  patch -d $_pkgfn -p1 --fuzz=0 < qt6-base-scale-below-one.patch
+  patch -d $_pkgfn -p1 --fuzz=0 < qt6-base-smooth-shrink.patch
+}
+# runs a default timeline on the built QtCore, its pass line is the rebuild's marker
+# the scale switch's name is only in a wayland library built with its patch
+# and a picture shrunk onto a device below 1 is smoothed only by a QtGui built with its patch
+check() {
+  ulimit -c 0
+  local dir rc=0
+  if ! grep -c QT_WAYLAND_NO_SCALE_BELOW_ONE "$srcdir"/build/lib/libQt6WaylandClient.so.6 >/dev/null; then
+    echo "[scale] result=refused reason=switch_not_in_built_library"
+    return 1
+  fi
+  echo "[scale] result=PASS"
+  dir=$(mktemp -d -p /tmp) || return 1
+  g++ -std=c++17 -fPIC -o "$dir/timeline-test" qt6-base-timeline-test.cpp $(pkg-config --cflags --libs Qt6Core) || { rm -rf "$dir"; return 1; }
+  if ! LD_LIBRARY_PATH="$srcdir/build/lib" ldd "$dir/timeline-test" | grep -c "$srcdir/build/lib/libQt6Core" >/dev/null; then
+    echo "[timeline] result=refused reason=built_qtcore_not_loaded"
+    rm -rf "$dir"
+    return 1
+  fi
+  env -i PATH=/usr/bin LD_LIBRARY_PATH="$srcdir/build/lib" QT_QPA_PLATFORM=offscreen timeout 60 "$dir/timeline-test" || rc=1
+  g++ -std=c++17 -fPIC -o "$dir/shrink-test" qt6-base-shrink-test.cpp $(pkg-config --cflags --libs Qt6Gui) || { rm -rf "$dir"; return 1; }
+  if ! LD_LIBRARY_PATH="$srcdir/build/lib" ldd "$dir/shrink-test" | grep -c "$srcdir/build/lib/libQt6Gui" >/dev/null; then
+    echo "[shrink] result=refused reason=built_qtgui_not_loaded"
+    rm -rf "$dir"
+    return 1
+  fi
+  env -i PATH=/usr/bin LD_LIBRARY_PATH="$srcdir/build/lib" timeout 60 "$dir/shrink-test" || rc=1
+  rm -rf "$dir"
+  return $rc
+}

@@ -1,0 +1,116 @@
+--- a/src/core/seat/cursor.hpp
++++ b/src/core/seat/cursor.hpp
+@@ -31,6 +31,13 @@
+     void hide_cursor();
+     int hide_ref_counter = 0;
+ 
++    // the cursor last asked for, a name or else a surface, shown again once nothing hides it
++    std::string wanted_name;
++    wlr_surface *wanted_surface = nullptr;
++    int wanted_hotspot_x = 0, wanted_hotspot_y = 0;
++    wf::wl_listener_wrapper on_wanted_surface_destroy;
++    void want_surface(wlr_surface *surface, int hotspot_x, int hotspot_y);
++
+     /**
+      * Delay setting the cursor, in order to avoid setting the cursor
+      * multiple times in a single frame and to avoid setting it in the middle
+--- a/src/core/seat/cursor.cpp
++++ b/src/core/seat/cursor.cpp
+@@ -18,6 +18,10 @@
+ 
+     wlr_cursor_map_to_output(cursor, NULL);
+     wlr_cursor_warp(cursor, NULL, cursor->x, cursor->y);
++    on_wanted_surface_destroy.set_callback([&] (void*)
++    {
++        want_surface(nullptr, 0, 0);
++    });
+     init_xcursor();
+     init_cursor_shape_manager();
+ 
+@@ -158,6 +162,8 @@
+             return;
+         }
+ 
++        want_surface(nullptr, 0, 0);
++        wanted_name = shape_name;
+         if (can_client_set_cursor())
+         {
+             wlr_cursor_set_xcursor(cursor, xcursor, shape_name);
+@@ -167,18 +173,33 @@
+     request_set_cursor_shape.connect(&cursor_shape_manager->events.request_set_shape);
+ }
+ 
+-void wf::cursor_t::set_cursor(std::string name)
++void wf::cursor_t::want_surface(wlr_surface *surface, int hotspot_x, int hotspot_y)
+ {
+-    if (!can_client_set_cursor())
++    wanted_name.clear();
++    wanted_surface   = surface;
++    wanted_hotspot_x = hotspot_x;
++    wanted_hotspot_y = hotspot_y;
++    on_wanted_surface_destroy.disconnect();
++    if (surface)
+     {
+-        return;
++        on_wanted_surface_destroy.connect(&surface->events.destroy);
+     }
++}
+ 
++void wf::cursor_t::set_cursor(std::string name)
++{
+     if (name == "default")
+     {
+         name = "left_ptr";
+     }
+ 
++    want_surface(nullptr, 0, 0);
++    wanted_name = name;
++    if (!can_client_set_cursor())
++    {
++        return;
++    }
++
+     if (name == last_cursor_name)
+     {
+         return;
+@@ -199,7 +220,14 @@
+         return;
+     }
+ 
+-    set_cursor("default");
++    // what was asked for while hidden, or else what showed before
++    if (wanted_name.empty())
++    {
++        wlr_cursor_set_surface(cursor, wanted_surface, wanted_hotspot_x, wanted_hotspot_y);
++    } else
++    {
++        set_cursor(wanted_name);
++    }
+ }
+ 
+ void wf::cursor_t::hide_cursor()
+@@ -223,11 +251,6 @@
+ void wf::cursor_t::set_cursor(
+     wlr_seat_pointer_request_set_cursor_event *ev, bool validate_request)
+ {
+-    if (!can_client_set_cursor())
+-    {
+-        return;
+-    }
+-
+     if (validate_request)
+     {
+         auto pointer_client = seat->seat->pointer_state.focused_client;
+@@ -242,6 +265,12 @@
+         wf::xwayland_adjust_cursor(ev->surface);
+     }
+ 
++    want_surface(ev->surface, ev->hotspot_x, ev->hotspot_y);
++    if (!can_client_set_cursor())
++    {
++        return;
++    }
++
+     wlr_cursor_set_surface(cursor, ev->surface, ev->hotspot_x, ev->hotspot_y);
+ 
+     last_cursor_name.clear();

@@ -1,0 +1,378 @@
+diff --git a/plugins/common/move-drag-interface.cpp b/plugins/common/move-drag-interface.cpp
+index 4043d0d7..515d971b 100644
+--- a/plugins/common/move-drag-interface.cpp
++++ b/plugins/common/move-drag-interface.cpp
+@@ -21,6 +21,7 @@
+ #include "wayfire/scene-render.hpp"
+ #include "wayfire/scene.hpp"
+ #include "wayfire/view-helpers.hpp"
++#include <wayfire/unstable/wlr-surface-node.hpp>
+ 
+ namespace wf
+ {
+@@ -151,8 +152,55 @@ struct dragged_view_t
+     // This is needed in case the view resizes or something like that, in which
+     // case we don't have access to the previous bbox.
+     wf::geometry_t last_bbox;
++
++    std::vector<wf::output_t*> outputs;
++
++    // where the pointer holds the window, from its top left corner, fixed at the start of the drag
++    wf::pointf_t grab_in_window;
+ };
+ 
++static void set_drag_outputs(const wf::scene::node_ptr& node, const std::optional<std::vector<wf::output_t*>>& outputs)
++{
++    if (auto surface = dynamic_cast<wf::scene::wlr_surface_node_t*>(node.get()))
++    {
++        surface->set_drag_outputs(outputs);
++    }
++
++    for (auto& child : node->get_children())
++    {
++        set_drag_outputs(child, outputs);
++    }
++}
++
++// the overlay draws a dragged view on every output, so tell its surfaces only where the window really is
++static std::vector<wf::output_t*> outputs_under(const dragged_view_t& v)
++{
++    auto wm = v.view->get_geometry();
++    double scale = v.transformer->scale_factor;
++    auto grab    = v.transformer->grab_position;
++    wf::geometry_t window = {
++        (int)std::floor(grab.x - v.grab_in_window.x * scale),
++        (int)std::floor(grab.y - v.grab_in_window.y * scale),
++        (int)std::ceil(wm.width * scale),
++        (int)std::ceil(wm.height * scale),
++    };
++
++    // the output under the window's centre goes first, it gives the scale
++    auto centre = wf::get_core().output_layout->find_closest_output(
++        {window.x + window.width / 2.0, window.y + window.height / 2.0});
++    std::vector<wf::output_t*> result = {centre};
++    for (auto wo : wf::get_core().output_layout->get_outputs())
++    {
++        auto shared = wf::geometry_intersection(window, wo->get_layout_geometry());
++        if ((wo != centre) && (shared.width > 0) && (shared.height > 0))
++        {
++            result.push_back(wo);
++        }
++    }
++
++    return result;
++}
++
+ // A node to render the dragged views in global coordinates.
+ // The assumption is that all nodes have a view transformer which transforms them to global (not output-local)
+ // coordinates and thus we just need to schedule them for rendering.
+@@ -177,6 +225,21 @@ class dragged_view_node_t : public wf::scene::node_t
+             std::dynamic_pointer_cast<dragged_view_node_t>(shared_from_this()), push_damage, output));
+     }
+ 
++    // the view that had the keyboard keeps it wherever the drag goes
++    wf::keyboard_focus_node_t keyboard_refocus(wf::output_t *output) override
++    {
++        for (auto& dragged : views)
++        {
++            if (dragged.view->is_mapped() && dragged.view->activated && dragged.view->get_keyboard_focus_surface())
++            {
++                return wf::keyboard_focus_node_t{dragged.view->get_surface_root_node().get(),
++                    wf::focus_importance::REGULAR};
++            }
++        }
++
++        return {};
++    }
++
+     wf::geometry_t get_bounding_box() override
+     {
+         wf::regionf_t bounding;
+@@ -381,6 +444,14 @@ void core_drag_t::start_drag(wayfire_toplevel_view grab_view, wf::pointf_t relat
+         // TODO: make this configurable!
+         start_wobbly_rel(v, dragged.transformer->relative_grab);
+ 
++        auto inner = tr->get_children_bounding_box();
++        auto wm    = v->get_geometry();
++        dragged.grab_in_window = {
++            inner.x + tr->relative_grab.x * inner.width - wm.x,
++            inner.y + tr->relative_grab.y * inner.height - wm.y,
++        };
++        dragged.outputs = outputs_under(dragged);
++        set_drag_outputs(v->get_surface_root_node(), dragged.outputs);
+         priv->all_views.push_back(dragged);
+         v->connect(&priv->on_view_unmap);
+     }
+@@ -451,6 +522,15 @@ void core_drag_t::handle_motion(wf::pointf_t to)
+     }
+ 
+     update_current_output(to);
++    for (auto& v : priv->all_views)
++    {
++        auto outputs = outputs_under(v);
++        if (outputs != v.outputs)
++        {
++            v.outputs = outputs;
++            set_drag_outputs(v.view->get_surface_root_node(), outputs);
++        }
++    }
+ 
+     drag_motion_signal data;
+     data.current_position = to;
+@@ -524,8 +604,13 @@ void core_drag_t::handle_input_released()
+ 
+     wf::get_core().set_cursor("default");
+ 
+-    // Lastly, let the plugins handle what happens on drag end.
++    // Lastly, let the plugins handle what happens on drag end, then hand the outputs back to the scene.
+     emit(&data);
++    for (auto& v : data.all_views)
++    {
++        set_drag_outputs(v.view->get_surface_root_node(), std::nullopt);
++    }
++
+     priv->view_held_in_place = false;
+     priv->on_view_unmap.disconnect();
+ 
+diff --git a/src/api/wayfire/unstable/wlr-surface-node.hpp b/src/api/wayfire/unstable/wlr-surface-node.hpp
+index db8794e4..49b44deb 100644
+--- a/src/api/wayfire/unstable/wlr-surface-node.hpp
++++ b/src/api/wayfire/unstable/wlr-surface-node.hpp
+@@ -6,6 +6,8 @@
+ #include <wayfire/scene.hpp>
+ #include <wayfire/nonstd/wlroots-full.hpp>
+ #include <wayfire/output-layout.hpp>
++#include <optional>
++#include <vector>
+ 
+ namespace wf
+ {
+@@ -78,6 +80,15 @@ class wlr_surface_node_t : public node_t, public zero_copy_texturable_node_t
+     void apply_current_surface_state();
+     void send_frame_done(bool delay_until_vblank);
+ 
++    // while dragged, the outputs the window really covers, or nullopt to follow the scene again
++    void set_drag_outputs(std::optional<std::vector<wf::output_t*>> outputs);
++    void update_outputs_later();
++
++  private:
++    std::vector<wf::output_t*> shown_on();
++
++  public:
++
+   private:
+     std::unique_ptr<pointer_interaction_t> ptr_interaction;
+     std::unique_ptr<touch_interaction_t> tch_interaction;
+diff --git a/src/view/wlr-surface-node.cpp b/src/view/wlr-surface-node.cpp
+index 00b9e65d..22c14a79 100644
+--- a/src/view/wlr-surface-node.cpp
++++ b/src/view/wlr-surface-node.cpp
+@@ -7,6 +7,9 @@
+ #include "wlr-surface-touch-interaction.cpp"
+ #include "wayfire/output-layout.hpp"
+ #include "fifo-output.hpp"
++#include "wayfire/toplevel-view.hpp"
++#include "wayfire/signal-definitions.hpp"
++#include <algorithm>
+ #include <glm/gtc/matrix_transform.hpp>
+ #include <memory>
+ #include <sstream>
+@@ -173,11 +176,38 @@ wf::scene::surface_state_t::~surface_state_t()
+     }
+ }
+ 
++static void refresh_surface_outputs(const wf::scene::node_ptr& node)
++{
++    if (auto surface = dynamic_cast<wf::scene::wlr_surface_node_t*>(node.get()))
++    {
++        surface->update_outputs_later();
++    }
++
++    for (auto& child : node->get_children())
++    {
++        refresh_surface_outputs(child);
++    }
++}
++
++// never freed, so exit does not disconnect it from a core that is already gone
++static auto *on_any_view_moved = new wf::signal::connection_t<wf::view_geometry_changed_signal>(
++    [] (wf::view_geometry_changed_signal *ev) { refresh_surface_outputs(ev->view->get_surface_root_node()); });
++
++void wf::scene::wlr_surface_node_t::update_outputs_later()
++{
++    idle_update_outputs.run_once([&] () { update_pending_outputs(); });
++}
++
+ wf::scene::wlr_surface_node_t::wlr_surface_node_t(wlr_surface *surface, bool autocommit) :
+     node_t(false), autocommit(autocommit)
+ {
+     this->surface = surface;
+     this->ptr_interaction = std::make_unique<wlr_surface_pointer_interaction_t>(surface, this);
++    if (!on_any_view_moved->is_connected())
++    {
++        wf::get_core().connect(on_any_view_moved);
++    }
++
+     this->tch_interaction = std::make_unique<wlr_surface_touch_interaction_t>(surface);
+ 
+     this->on_surface_destroyed.set_callback([=] (void*)
+@@ -613,35 +643,89 @@ void wf::scene::wlr_surface_node_t::handle_leave(wf::output_t *output)
+     idle_update_outputs.run_once([&] () { update_pending_outputs(); });
+ }
+ 
++// outputs a dragged surface is shown on, set by the drag while its overlay draws it everywhere
++static std::vector<std::pair<std::weak_ptr<wf::scene::node_t>, std::vector<wf::output_t*>>> drag_outputs;
++
++static const std::vector<wf::output_t*> *drag_outputs_of(const wf::scene::node_t *node)
++{
++    drag_outputs.erase(std::remove_if(drag_outputs.begin(), drag_outputs.end(),
++        [] (auto& entry) { return entry.first.expired(); }), drag_outputs.end());
++    for (auto& [weak, outputs] : drag_outputs)
++    {
++        if (weak.lock().get() == node)
++        {
++            return &outputs;
++        }
++    }
++
++    return nullptr;
++}
++
++void wf::scene::wlr_surface_node_t::set_drag_outputs(std::optional<std::vector<wf::output_t*>> outputs)
++{
++    drag_outputs.erase(std::remove_if(drag_outputs.begin(), drag_outputs.end(),
++        [&] (auto& entry) { return entry.first.lock().get() == this; }), drag_outputs.end());
++    if (outputs)
++    {
++        drag_outputs.emplace_back(weak_from_this(), std::move(*outputs));
++    }
++
++    idle_update_outputs.run_once([&] () { update_pending_outputs(); });
++}
++
++std::vector<wf::output_t*> wf::scene::wlr_surface_node_t::shown_on()
++{
++    std::vector<wf::output_t*> result;
++    if (auto dragged = drag_outputs_of(this))
++    {
++        auto live = wf::get_core().output_layout->get_outputs();
++        std::copy_if(dragged->begin(), dragged->end(), std::back_inserter(result),
++            [&] (auto wo) { return std::find(live.begin(), live.end(), wo) != live.end(); });
++        return result;
++    }
++
++    for (auto& [wo, _] : visibility)
++    {
++        result.push_back(wo);
++    }
++
++    return result;
++}
++
+ void wf::scene::wlr_surface_node_t::update_pending_outputs()
+ {
+     for (auto& [wo, delta] : pending_visibility_delta)
+     {
+-        if (delta > 0)
++        if (!visibility.count(wo) && (delta < 0))
+         {
+-            visibility[wo] += delta;
+-            if (surface)
+-            {
+-                wlr_surface_send_enter(surface, wo->handle);
+-            }
+-        } else if (delta < 0)
++            // output was destroyed, ignore.
++            continue;
++        }
++
++        visibility[wo] += delta;
++        if (visibility[wo] <= 0)
+         {
+-            if (!visibility.count(wo))
+-            {
+-                // output was destroyed, ignore.
+-                continue;
+-            }
++            visibility.erase(wo);
++        }
++    }
+ 
+-            visibility[wo] += delta;
+-            if ((visibility[wo] <= 0) && surface)
++    pending_visibility_delta.clear();
++    if (surface)
++    {
++        auto shown = shown_on();
++        wlr_surface_output *entered, *next;
++        wl_list_for_each_safe(entered, next, &surface->current_outputs, link)
++        {
++            auto wo = wf::get_core().output_layout->find_output(entered->output);
++            if (std::find(shown.begin(), shown.end(), wo) == shown.end())
+             {
+-                wlr_surface_send_leave(surface, wo->handle);
++                wlr_surface_send_leave(surface, entered->output);
+             }
++        }
+ 
+-            if (visibility[wo] <= 0)
+-            {
+-                visibility.erase(wo);
+-            }
++        for (auto wo : shown)
++        {
++            wlr_surface_send_enter(surface, wo->handle);
+         }
+     }
+ 
+@@ -654,7 +738,6 @@ void wf::scene::wlr_surface_node_t::update_pending_outputs()
+     }
+ 
+     update_fifo_output();
+-    pending_visibility_delta.clear();
+ }
+ 
+ void wf::scene::wlr_surface_node_t::update_fifo_output()
+@@ -666,15 +749,40 @@ void wf::scene::wlr_surface_node_t::update_fifo_output()
+     }
+ }
+ 
++// a toplevel takes the scale of the output under its centre, so grazing a neighbour changes nothing
++static wf::output_t *centre_output(wlr_surface *surface)
++{
++    auto root = surface ? wlr_surface_get_root_surface(surface) : nullptr;
++    auto view = (root && root->resource) ? wf::toplevel_cast(wf::wl_surface_to_wayfire_view(root->resource)) : nullptr;
++    if (!view || !view->get_output())
++    {
++        return nullptr;
++    }
++
++    auto g = view->get_geometry() + wf::origin(view->get_output()->get_layout_geometry());
++    return wf::get_core().output_layout->find_closest_output({g.x + g.width / 2.0, g.y + g.height / 2.0});
++}
++
+ wf::output_t*wf::scene::wlr_surface_node_t::guess_primary_output()
+ {
+-    if (visibility.empty())
++    auto shown = shown_on();
++    if (shown.empty())
+     {
+         return nullptr;
+     }
+ 
++    if (drag_outputs_of(this))
++    {
++        return shown.front();
++    }
++
++    if (auto centre = centre_output(surface); std::find(shown.begin(), shown.end(), centre) != shown.end())
++    {
++        return centre;
++    }
++
+     wf::output_t *primary = nullptr;
+-    for (auto& [wo, _] : visibility)
++    for (auto wo : shown)
+     {
+         if (!primary || (wo->handle->scale > primary->handle->scale))
+         {

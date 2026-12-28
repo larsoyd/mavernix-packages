@@ -1,0 +1,51 @@
+--- a/Kvantum/style/Kvantum.cpp	2026-12-15 01:38:03.205015360 +0100
++++ b/Kvantum/style/Kvantum.cpp	2026-12-15 01:33:56.257238775 +0100
+@@ -2528,6 +2528,12 @@
+             {
+               fspec.isAttached = true;
+               fspec.HPos = kind;
++              if ((kind == tbLeft || kind == tbMiddle)
++                  && themeRndr_ && themeRndr_->isValid()
++                  && themeRndr_->elementExists(fspec.element + "-separator"))
++              {
++                drawSep = true;
++              }
+             }
+           }
+         }
+@@ -9857,8 +9863,9 @@
+         {
+           /* in case there isn't enough space */
+           QFont fnt(painter->font());
+-          if ((opt->features & QStyleOptionButton::AutoDefaultButton)
+-              || (opt->features & QStyleOptionButton::DefaultButton)
++          if ((!hspec_.normal_default_pushbutton
++               && ((opt->features & QStyleOptionButton::AutoDefaultButton)
++                   || (opt->features & QStyleOptionButton::DefaultButton)))
+               || lspec.boldFont)
+             fnt.setWeight(lspec.boldness);
+           txtSize = textSize(fnt,txt);
+@@ -10132,8 +10139,9 @@
+             h = pb->height();
+           }
+           QFont fnt(painter->font());
+-          if ((opt->features & QStyleOptionButton::AutoDefaultButton)
+-              || (opt->features & QStyleOptionButton::DefaultButton)
++          if ((!hspec_.normal_default_pushbutton
++               && ((opt->features & QStyleOptionButton::AutoDefaultButton)
++                   || (opt->features & QStyleOptionButton::DefaultButton)))
+               || lspec.boldFont)
+             fnt.setWeight(lspec.boldness);
+           QSize txtSize = textSize(fnt,opt->text);
+@@ -14502,8 +14510,9 @@
+             s = s + QSize(lspec.tispace, 0);
+           /* take into account the boldness of default button text
+              and also the possibility of boldness in general */
+-          if ((opt->features & QStyleOptionButton::AutoDefaultButton)
+-              || (opt->features & QStyleOptionButton::DefaultButton)
++          if ((!hspec_.normal_default_pushbutton
++               && ((opt->features & QStyleOptionButton::AutoDefaultButton)
++                   || (opt->features & QStyleOptionButton::DefaultButton)))
+               || lspec.boldFont)
+           {
+             QFont f;

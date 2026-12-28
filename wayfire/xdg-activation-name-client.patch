@@ -1,0 +1,44 @@
+diff --git a/plugins/protocols/xdg-activation.cpp b/plugins/protocols/xdg-activation.cpp
+index d87beee5..212a3d5f 100644
+--- a/plugins/protocols/xdg-activation.cpp
++++ b/plugins/protocols/xdg-activation.cpp
+@@ -44,6 +44,20 @@ class wayfire_xdg_activation_protocol_impl : public wf::plugin_interface_t
+     }
+ 
+   private:
++    // names the client behind a surface, so a refused request can be traced to its program
++    static std::string describe(wlr_surface *surface)
++    {
++        if (!surface)
++        {
++            return "no surface";
++        }
++
++        pid_t pid = 0;
++        wl_client_get_credentials(wl_resource_get_client(surface->resource), &pid, nullptr, nullptr);
++        wayfire_view view = wf::wl_surface_to_wayfire_view(surface->resource);
++        return "app_id=" + (view ? view->get_app_id() : std::string("none")) + " pid=" + std::to_string(pid);
++    }
++
+     void set_callbacks()
+     {
+         xdg_activation_request_activate.set_callback([this] (void *data)
+@@ -52,7 +66,7 @@ class wayfire_xdg_activation_protocol_impl : public wf::plugin_interface_t
+ 
+             if (!event->token->seat)
+             {
+-                LOGI("Denying focus request, token was rejected at creation");
++                LOGI("Denying focus request, token was rejected at creation, for ", describe(event->surface));
+                 return;
+             }
+ 
+@@ -88,7 +102,8 @@ class wayfire_xdg_activation_protocol_impl : public wf::plugin_interface_t
+             if (!token->seat)
+             {
+                 // note: for a valid seat, wlroots already checks that the serial is valid
+-                LOGI("Not registering activation token, seat was not supplied");
++                LOGI("Not registering activation token, seat was not supplied, from ", describe(token->surface),
++                    " app_id_hint=", token->app_id ? token->app_id : "");
+                 return;
+             }
+ 

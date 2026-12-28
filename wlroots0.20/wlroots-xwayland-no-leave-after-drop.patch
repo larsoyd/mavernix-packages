@@ -1,0 +1,20 @@
+diff --git a/xwayland/selection/dnd.c b/xwayland/selection/dnd.c
+index 0e5a367..ec952ef 100644
+--- a/xwayland/selection/dnd.c
++++ b/xwayland/selection/dnd.c
+@@ -278,10 +278,14 @@ static void xwm_set_drag_focus(struct wlr_xwm *xwm, struct wlr_xwayland_surface
+ 		return;
+ 	}
+ 
+-	if (xwm->drag_focus != NULL) {
++	// a window that got XdndDrop may still be fetching the data, a leave now cancels its drop
++	if (xwm->drag_focus != NULL && xwm->drag_focus != xwm->drop_focus) {
+ 		wlr_data_source_dnd_action(xwm->drag->source,
+ 			WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE);
+ 		xwm_dnd_send_leave(xwm);
++	} else if (xwm->drag_focus != NULL) {
++		wlr_log(WLR_DEBUG, "no XdndLeave after XdndDrop window=%" PRIu32,
++			xwm->drag_focus->window_id);
+ 	}
+ 
+ 	wl_list_remove(&xwm->drag_focus_destroy.link);

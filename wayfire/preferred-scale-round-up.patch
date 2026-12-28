@@ -1,0 +1,12 @@
+--- a/src/view/wlr-surface-node.cpp
++++ b/src/view/wlr-surface-node.cpp
+@@ -647,7 +647,8 @@
+     if (auto primary_output = guess_primary_output();primary_output && surface)
+     {
+         wlr_fractional_scale_v1_notify_scale(surface, primary_output->get_scale());
+-        wlr_surface_set_preferred_buffer_scale(surface, primary_output->get_scale());
++        // the protocol takes an integer and wlroots aborts on 0, so scales below 1 must round up
++        wlr_surface_set_preferred_buffer_scale(surface, std::ceil(primary_output->get_scale()));
+         update_preferred_image_description();
+     }
+ 

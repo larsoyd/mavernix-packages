@@ -1,0 +1,812 @@
+diff -ruN a/Kvantum/style/CMakeLists.txt b/Kvantum/style/CMakeLists.txt
+--- a/Kvantum/style/CMakeLists.txt
++++ b/Kvantum/style/CMakeLists.txt
+@@ -87,6 +87,7 @@
+       eventFiltering.cpp
+       polishing.cpp
+       rendering.cpp
++      smoothtext.cpp
+       standardIcons.cpp
+       viewItems.cpp
+       KvantumPlugin.cpp
+diff -ruN a/Kvantum/style/Kvantum.cpp b/Kvantum/style/Kvantum.cpp
+--- a/Kvantum/style/Kvantum.cpp
++++ b/Kvantum/style/Kvantum.cpp
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "Kvantum.h"
++#include "smoothtext.h"
+ 
+ #include <QDir>
+ #include <QPainter>
+@@ -17241,6 +17242,16 @@
+   if (!(flags & Qt::AlignVertical_Mask))
+     flags |= Qt::AlignVCenter;
+ 
++  if (tspec_.smooth_item_text)
++  {
++    const QBrush brush = textRole == QPalette::NoRole ? painter->pen().brush() : pal.brush(textRole);
++    if (brush.style() == Qt::SolidPattern
++        && drawSmoothText(painter, rect, flags, text, brush.color(), QColor(), QColor(), 0, true))
++    {
++      return;
++    }
++  }
++
+   QCommonStyle::drawItemText(painter, rect, flags, pal, enabled, text, textRole);
+ }
+ 
+diff -ruN a/Kvantum/style/rendering.cpp b/Kvantum/style/rendering.cpp
+--- a/Kvantum/style/rendering.cpp
++++ b/Kvantum/style/rendering.cpp
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "Kvantum.h"
++#include "smoothtext.h"
+ 
+ #include <QSvgRenderer>
+ #include <QPixmapCache>
+@@ -1096,9 +1097,9 @@
+                                                       : QPalette::Active,
+                                            textRole);
+ 
++      QColor shadowColor;
+       if (lspec.hasShadow)
+       {
+-        QColor shadowColor;
+         if (isInactive)
+         {
+           shadowColor = getFromRGBA(lspec.inactiveShadowColor);
+@@ -1107,13 +1108,23 @@
+         }
+         else
+           shadowColor = getFromRGBA(lspec.shadowColor);
+-
++        if (lspec.a < 255)
++          shadowColor.setAlpha(lspec.a);
+         /* the shadow should have enough contrast with the text */
+-        if (enoughContrast(txtCol, shadowColor))
++        if (!enoughContrast(txtCol, shadowColor))
++          shadowColor = QColor();
++      }
++
++      /* smooth text has one shadow straight below it */
++      if (!(lspec.smoothText
++            && (!shadowColor.isValid() || (lspec.xshift == 0 && lspec.depth == 1))
++            && drawSmoothText(painter, rtext, talign, text, txtCol, bottomCol,
++                              shadowColor, lspec.yshift,
++                              !(state >= 0 && (lspec.smoothThin & (1 << state))))))
++      {
++        if (shadowColor.isValid())
+         {
+           painter->save();
+-          if (lspec.a < 255)
+-            shadowColor.setAlpha(lspec.a);
+           painter->setOpacity(shadowColor.alphaF());
+           shadowColor.setAlpha(255);
+           painter->setPen(shadowColor);
+@@ -1126,33 +1137,33 @@
+           }
+           painter->restore();
+         }
+-      }
+ 
+-      painter->save();
+-      painter->setOpacity(txtCol.alphaF());
+-      txtCol.setAlpha(255);
+-      if (bottomCol.isValid())
+-      {
+-        /* the gradient spans the ink of the text, top to bottom, on whole pixels */
+-        QRect ink = painter->boundingRect(rtext,talign,text);
+-        if (!text.contains(QLatin1Char('\n')))
++        painter->save();
++        painter->setOpacity(txtCol.alphaF());
++        txtCol.setAlpha(255);
++        if (bottomCol.isValid())
+         {
+-          QFontMetrics fm(painter->font());
+-          int baseline = ink.top() + fm.ascent();
+-          QRect tight = fm.tightBoundingRect(text);
+-          ink.setTop(baseline + tight.top());
+-          ink.setBottom(baseline + tight.bottom());
++          /* the gradient spans the ink of the text, top to bottom, on whole pixels */
++          QRect ink = painter->boundingRect(rtext,talign,text);
++          if (!text.contains(QLatin1Char('\n')))
++          {
++            QFontMetrics fm(painter->font());
++            int baseline = ink.top() + fm.ascent();
++            QRect tight = fm.tightBoundingRect(text);
++            ink.setTop(baseline + tight.top());
++            ink.setBottom(baseline + tight.bottom());
++          }
++          bottomCol.setAlpha(255);
++          QLinearGradient gradient(0, ink.top(), 0, ink.bottom() + 1);
++          gradient.setColorAt(0, txtCol);
++          gradient.setColorAt(1, bottomCol);
++          painter->setPen(QPen(QBrush(gradient), 1));
+         }
+-        bottomCol.setAlpha(255);
+-        QLinearGradient gradient(0, ink.top(), 0, ink.bottom() + 1);
+-        gradient.setColorAt(0, txtCol);
+-        gradient.setColorAt(1, bottomCol);
+-        painter->setPen(QPen(QBrush(gradient), 1));
++        else
++          painter->setPen(txtCol);
++        painter->drawText(rtext,talign,text);
++        painter->restore();
+       }
+-      else
+-        painter->setPen(txtCol);
+-      painter->drawText(rtext,talign,text);
+-      painter->restore();
+       if (lspec.boldFont)
+         painter->restore();
+       if (lspec.italicFont)
+diff -ruN a/Kvantum/style/smoothtext.cpp b/Kvantum/style/smoothtext.cpp
+--- a/Kvantum/style/smoothtext.cpp
++++ b/Kvantum/style/smoothtext.cpp
+@@ -0,0 +1,540 @@
++/*
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "smoothtext.h"
++
++#include <QCache>
++#include <QFontMetricsF>
++#include <QGlyphRun>
++#include <QImage>
++#include <QVector>
++#include <QMutex>
++#include <QPaintEngine>
++#include <QPainter>
++#include <QPainterPath>
++#include <QRawFont>
++#include <QTextLayout>
++#include <QTransform>
++
++#include <algorithm>
++#include <cmath>
++
++namespace Kvantum {
++
++namespace {
++
++/* em fractions each edge moves out by, and the most it may move in pixels */
++const double dilateX = 0.0121;
++const double dilateY = 0.015125;
++const double dilateCap = 0.3;
++const int subSamples = 4;
++const int taps = 19;
++/* taps start 7 samples left of a pixel's first sample, each kernel sums to 1023 of 1024 */
++const int redKernel[taps] = {1, 0, -13, -30, -21, 41, 148, 257, 297, 238, 129, 30, -21, -24, -9, 0, 0, 0, 0};
++const int greenKernel[taps] = {0, 0, 1, -11, -30, -27, 33, 143, 258, 312, 251, 133, 26, -30, -29, -9, 2, 0, 0};
++const int blueKernel[taps] = {0, 0, -1, -2, -10, -21, -14, 40, 137, 238, 290, 247, 141, 38, -21, -29, -12, 0, 1};
++/* text is laid out this large, so that neither hinting nor stem darkening touches its outlines */
++const int layoutSize = 2048;
++/* outlines are flattened to within a 128th of a pixel */
++const double fineness = 64;
++/* pixels kept around the text for the filter's reach and the widened stems */
++const int margin = 3;
++/* letters sit this far right of a pen on a whole pixel */
++const double penShift = 0.125;
++/* kilobytes of drawn lines kept between paints */
++const int keptLines = 2048;
++
++/* pixels with y up from the baseline */
++typedef QVector<QPointF> Contour;
++
++/* how much of each pixel's red, green and blue the letters cover, 0 to 255,
++   with the pen "margin" pixels in and the baseline "margin" rows under the ascent */
++struct Mask
++{
++  int width, height;
++  QByteArray level;
++  /* rows of the glyphs' own boxes, outward to whole pixels */
++  int top, bottom;
++
++  const uchar *at(int x, int y) const
++  {
++    return reinterpret_cast<const uchar*>(level.constData()) + (y * width + x) * 3;
++  }
++};
++
++/* one line's letters as last drawn, without a mask when they cannot be drawn here */
++struct Line
++{
++  Mask mask;
++  double width;
++  int ascent;
++};
++
++struct Knots
++{
++  double from[6], to[6];
++};
++
++struct Fit
++{
++  Knots knots;
++  double bend;
++};
++
++double signedArea(const Contour &contour)
++{
++  double area = 0;
++  for (int i = 0; i < contour.size(); ++i)
++  {
++    const QPointF &a = contour.at(i);
++    const QPointF &b = contour.at((i + 1) % contour.size());
++    area += a.x() * b.y() - b.x() * a.y();
++  }
++  return area / 2;
++}
++
++/* flattened contours of one glyph, outer ones turning left so that dilation grows them */
++QVector<Contour> glyphContours(const QPainterPath &outline, double k, const QPointF &origin)
++{
++  QVector<Contour> contours;
++  const auto polygons = outline.toSubpathPolygons(QTransform::fromScale(k * fineness, k * fineness));
++  double area = 0;
++  for (const QPolygonF &polygon : polygons)
++  {
++    Contour contour;
++    for (const QPointF &point : polygon)
++      contour.append(QPointF(origin.x() + point.x() / fineness, origin.y() - point.y() / fineness));
++    if (contour.size() > 1 && contour.first() == contour.last())
++      contour.removeLast();
++    if (contour.size() < 3)
++      continue;
++    area += signedArea(contour);
++    contours.append(contour);
++  }
++  if (area < 0)
++  {
++    for (Contour &contour : contours)
++      std::reverse(contour.begin(), contour.end());
++  }
++  return contours;
++}
++
++/* each edge moves out along its run, then everything rises, so stems widen and letters grow up */
++Contour dilate(const Contour &contour, double dx, double dy)
++{
++  auto sign = [](double value) { return double((value > 0) - (value < 0)); };
++  Contour out;
++  for (int i = 0; i < contour.size(); ++i)
++  {
++    const QPointF &a = contour.at(i);
++    const QPointF &b = contour.at((i + 1) % contour.size());
++    const QPointF shift(dx * sign(b.y() - a.y()), dy - dy * sign(b.x() - a.x()));
++    out.append(a + shift);
++    out.append(b + shift);
++  }
++  return out;
++}
++
++Fit stemPreservingFit(double o, double cap, double top, double stem, double d, double oTo, double capTo)
++{
++  const double bar = std::min(std::min(stem, 0.333 * o), (cap - o) * 0.5);
++  Fit fit = {{{-d, bar + d, o + d, cap - bar - d, cap + d, top + d},
++              {-d, bar + d, oTo - d, capTo - bar - 3 * d, capTo - d, top + d}}, 0};
++  Knots &k = fit.knots;
++  const double low = (k.to[2] - k.to[1]) / (k.from[2] - k.from[1]);
++  double middle = (k.to[3] - k.to[2]) / (k.from[3] - k.from[2]);
++  if (middle < 0.75 || middle - low > 0.3)
++  {
++    k.to[4] = cap + d;
++    k.to[3] = cap - bar - d;
++    middle = (k.to[3] - k.to[2]) / (k.from[3] - k.from[2]);
++  }
++  fit.bend = std::abs(low - 1) + std::abs(middle - 1);
++  return fit;
++}
++
++bool letterBox(const QRawFont &font, QChar letter, double k, QRectF *box)
++{
++  const auto glyphs = font.glyphIndexesForString(QString(letter));
++  if (glyphs.size() != 1 || glyphs.first() == 0)
++    return false;
++  const QRectF bounds = font.pathForGlyph(glyphs.first()).boundingRect();
++  *box = QRectF(bounds.x() * k, bounds.y() * k, bounds.width() * k, bounds.height() * k);
++  return !bounds.isEmpty();
++}
++
++/* x height and cap height land on whole pixels, from 7 to 18 pixels only */
++bool hintKnots(const QRawFont &font, double k, double pixels, double d, Knots *knots)
++{
++  if (pixels != std::floor(pixels) || pixels < 7 || pixels > 18)
++    return false;
++  QRectF round, flat, stem;
++  if (!letterBox(font, QLatin1Char('o'), k, &round) || !letterBox(font, QLatin1Char('X'), k, &flat)
++      || !letterBox(font, QLatin1Char('l'), k, &stem))
++  {
++    return false;
++  }
++  const double o = -round.top(), cap = -flat.top();
++  if (cap <= 0 || o / cap > 0.85)
++    return false;
++  const double top = cap * 1.4;
++  const Fit grown = stemPreservingFit(o, cap, top, stem.width(), d, std::floor(2 * d + o + 0.5),
++                                      std::floor(2 * d + cap + 0.5));
++  const Fit plain = stemPreservingFit(o, cap, top, stem.width(), d, std::floor(o + 0.5),
++                                      std::floor(cap + 0.5));
++  *knots = grown.bend <= plain.bend ? grown.knots : plain.knots;
++  return true;
++}
++
++/* past the end knots a height moves by the shift of the nearest one, so descenders keep their depth */
++double hint(double y, const Knots &k)
++{
++  if (y <= k.from[0])
++    return y + k.to[0] - k.from[0];
++  if (y >= k.from[5])
++    return y + k.to[5] - k.from[5];
++  int i = 1;
++  while (y > k.from[i])
++    ++i;
++  const double t = (y - k.from[i - 1]) / (k.from[i] - k.from[i - 1]);
++  return k.to[i - 1] + t * (k.to[i] - k.to[i - 1]);
++}
++
++/* four columns per pixel, each the mean of four rows, as whole 4096ths */
++QVector<int> coverage(const QVector<Contour> &contours, int width, int height, int baseline)
++{
++  QImage sheet(width * subSamples, height * subSamples, QImage::Format_Grayscale8);
++  sheet.fill(0);
++  QPainterPath shapes;
++  shapes.setFillRule(Qt::WindingFill);
++  for (const Contour &contour : contours)
++  {
++    shapes.moveTo(contour.first().x(), baseline - contour.first().y());
++    for (int i = 1; i < contour.size(); ++i)
++      shapes.lineTo(contour.at(i).x(), baseline - contour.at(i).y());
++    shapes.closeSubpath();
++  }
++  QPainter painter(&sheet);
++  painter.setRenderHint(QPainter::Antialiasing);
++  painter.scale(subSamples, subSamples);
++  painter.fillPath(shapes, Qt::white);
++  painter.end();
++
++  QVector<int> samples(width * subSamples * height);
++  for (int y = 0; y < height; ++y)
++  {
++    for (int x = 0; x < width * subSamples; ++x)
++    {
++      int sum = 0;
++      for (int sub = 0; sub < subSamples; ++sub)
++        sum += sheet.constScanLine(y * subSamples + sub)[x];
++      samples[y * width * subSamples + x] = int(std::lround(sum * 4096.0 / (255.0 * subSamples)));
++    }
++  }
++  return samples;
++}
++
++/* 8 bit coverage to the 10 bit weight a blend uses */
++double weightOf(int level)
++{
++  return std::lround(level * 1024.0 / 255.0) / 1024.0;
++}
++
++void filterColors(const QVector<int> &samples, Mask &mask)
++{
++  const int *kernels[3] = {redKernel, greenKernel, blueKernel};
++  const int columns = mask.width * subSamples;
++  uchar *levels = reinterpret_cast<uchar*>(mask.level.data());
++  for (int y = 0; y < mask.height; ++y)
++  {
++    const int *row = samples.constData() + y * columns;
++    for (int x = 0; x < mask.width; ++x)
++    {
++      for (int channel = 0; channel < 3; ++channel)
++      {
++        long sum = 0;
++        for (int tap = 0; tap < taps; ++tap)
++        {
++          const int at = x * subSamples + tap - 7;
++          if (at >= 0 && at < columns)
++            sum += long(kernels[channel][tap]) * row[at];
++        }
++        /* kept at five bits, as the mask is stored */
++        const int level = int(std::floor((sum + 0x1c00) / 16384.0));
++        const int five = level > 255 ? 31 : (std::max(level, 0) >> 3);
++        levels[(y * mask.width + x) * 3 + channel] = uchar((five << 3) | (five >> 2));
++      }
++    }
++  }
++}
++
++/* a font of pictures, told by its tables alone */
++bool hasPictures(const QRawFont &font)
++{
++  for (const char *table : {"CBDT", "COLR", "sbix", "SVG "})
++  {
++    if (!font.fontTable(table).isEmpty())
++      return true;
++  }
++  return false;
++}
++
++/* the line's letters with "k" turning layout units into pixels and "underline" a bar to add, if valid */
++bool rasterize(const QTextLine &line, double k, double pixels, const QRectF &underline, bool widen, Mask &mask)
++{
++  QVector<Contour> contours;
++  double top = INFINITY, bottom = -INFINITY;
++  const double dx = widen ? std::min(dilateX * pixels, dilateCap) : 0;
++  const double dy = widen ? std::min(dilateY * pixels, dilateCap) : 0;
++  const int baseline = mask.height - margin - int(std::ceil(line.descent() * k));
++  const auto runs = line.glyphRuns();
++  for (const QGlyphRun &run : runs)
++  {
++    const QRawFont font = run.rawFont();
++    /* pictures cannot be drawn here, and asking their font for an outline changes how wide Qt draws them later */
++    if (hasPictures(font))
++      return false;
++    Knots knots;
++    const bool fitted = hintKnots(font, k, pixels, dy, &knots);
++    const auto glyphs = run.glyphIndexes();
++    const auto places = run.positions();
++    for (int i = 0; i < glyphs.size(); ++i)
++    {
++      const QPainterPath outline = font.pathForGlyph(glyphs.at(i));
++      if (outline.isEmpty())
++        continue;
++      const QPointF origin(margin + penShift + places.at(i).x() * k, (line.ascent() - places.at(i).y()) * k);
++      const QRectF bounds = outline.boundingRect();
++      top = std::min(top, baseline - origin.y() + bounds.top() * k);
++      bottom = std::max(bottom, baseline - origin.y() + bounds.bottom() * k);
++      const QVector<Contour> shapes = glyphContours(outline, k, origin);
++      for (const Contour &shape : shapes)
++      {
++        Contour grown = dilate(shape, dx, dy);
++        if (fitted)
++        {
++          for (QPointF &point : grown)
++            point.setY(hint(point.y(), knots));
++        }
++        contours.append(grown);
++      }
++    }
++  }
++  if (contours.isEmpty())
++    return false;
++  if (underline.isValid())
++  {
++    contours.append({QPointF(underline.left(), -underline.bottom()), QPointF(underline.right(), -underline.bottom()),
++                     QPointF(underline.right(), -underline.top()), QPointF(underline.left(), -underline.top())});
++  }
++  mask.top = int(std::floor(top));
++  mask.bottom = int(std::ceil(bottom));
++  filterColors(coverage(contours, mask.width, mask.height, baseline), mask);
++  return true;
++}
++
++/* lays the text out and draws its letters, "underlined" being the place of a letter to underline or -1 */
++Line drawnLine(const QString &text, const QFont &textFont, double pixels, double scale, int underlined, bool widen)
++{
++  Line drawn = {{0, 0, QByteArray(), 0, 0}, 0, 0};
++  QFont font(textFont);
++  font.setHintingPreference(QFont::PreferNoHinting);
++  font.setPixelSize(layoutSize);
++  const double k = pixels / layoutSize;
++  QTextLayout layout(text, font);
++  QTextOption option;
++  option.setWrapMode(QTextOption::NoWrap);
++  layout.setTextOption(option);
++  layout.beginLayout();
++  QTextLine line = layout.createLine();
++  if (!line.isValid())
++    return drawn;
++  line.setLineWidth(1e7);
++  layout.endLayout();
++  drawn.width = line.naturalTextWidth() * k;
++  drawn.ascent = int(std::ceil(line.ascent() * k));
++
++  QRectF underline;
++  if (underlined >= 0)
++  {
++    const QFontMetricsF metrics(textFont);
++    const double from = std::floor(margin + line.cursorToX(underlined) * k);
++    const double to = std::ceil(margin + line.cursorToX(underlined + 1) * k);
++    underline = QRectF(from, std::round(metrics.underlinePos() * scale), to - from,
++                       std::max(1.0, std::round(metrics.lineWidth() * scale)));
++  }
++  Mask mask = {int(std::ceil(drawn.width)) + 2 * margin,
++               drawn.ascent + int(std::ceil(line.descent() * k)) + 2 * margin, QByteArray(), 0, 0};
++  mask.level = QByteArray(mask.width * mask.height * 3, '\0');
++  if (rasterize(line, k, pixels, underline, widen, mask))
++    drawn.mask = mask;
++  return drawn;
++}
++
++/* the same letters are asked for at every paint, so the last ones drawn are kept */
++Line lineFor(const QString &text, const QFont &font, double pixels, double scale, int underlined, bool widen)
++{
++  static QCache<QString, Line> kept(keptLines);
++  static QMutex guard;
++  const QString key = font.key() + QLatin1Char('\n') + QString::number(pixels) + QLatin1Char('\n')
++                      + QString::number(scale) + QLatin1Char('\n') + QString::number(underlined)
++                      + (widen ? QLatin1Char('w') : QLatin1Char('t')) + text;
++  QMutexLocker locker(&guard);
++  if (const Line *line = kept.object(key))
++    return *line;
++  locker.unlock();
++  const Line drawn = drawnLine(text, font, pixels, scale, underlined, widen);
++  locker.relock();
++  kept.insert(key, new Line(drawn), 1 + drawn.mask.level.size() / 1024);
++  return drawn;
++}
++
++/* mixes in gamma 2 under the letters' coverage, then by the color's own alpha in a straight line */
++void mix(QRgb *pixel, const uchar *levels, const double weights[256], const double color[4])
++{
++  if (levels[0] == 0 && levels[1] == 0 && levels[2] == 0)
++    return;
++  const double coverage[3] = {weights[levels[0]], weights[levels[1]], weights[levels[2]]};
++  const int shifts[3] = {16, 8, 0};
++  const double alpha = qAlpha(*pixel) / 255.0;
++  const double reach = color[3] * (coverage[0] + coverage[1] + coverage[2]) / 3;
++  const double alphaOut = alpha + (1 - alpha) * reach;
++  QRgb out = QRgb(std::lround(alphaOut * 255)) << 24;
++  for (int channel = 0; channel < 3; ++channel)
++  {
++    const double d = alpha > 0 ? ((*pixel >> shifts[channel]) & 255) / 255.0 / alpha : 0.0;
++    const double w = coverage[channel], s = color[channel];
++    const double mixed = d + (std::sqrt(w * s * s + (1 - w) * d * d) - d) * color[3];
++    out |= QRgb(std::lround(std::clamp(mixed * alphaOut, 0.0, 1.0) * 255)) << shifts[channel];
++  }
++  *pixel = out;
++}
++
++/* the text without its mnemonic marks, and the place of the letter they underline or -1 */
++QString withoutMnemonics(const QString &text, int alignment, int *underlined)
++{
++  *underlined = -1;
++  if (!(alignment & (Qt::TextShowMnemonic | Qt::TextHideMnemonic)))
++    return text;
++  QString plain;
++  for (int i = 0; i < text.size(); ++i)
++  {
++    if (text.at(i) == QLatin1Char('&') && i + 1 < text.size())
++    {
++      ++i;
++      if (text.at(i) != QLatin1Char('&') && !(alignment & Qt::TextHideMnemonic))
++        *underlined = plain.size();
++    }
++    plain += text.at(i);
++  }
++  return plain;
++}
++
++}
++
++bool drawSmoothText(QPainter *painter, const QRect &rect, int alignment,
++                    const QString &text, const QColor &top, const QColor &bottom,
++                    const QColor &shadow, int drop, bool widen)
++{
++  /* the mix needs the pixels under the text, which only an image target gives */
++  QPaintEngine *engine = painter->paintEngine();
++  if (!engine || engine->type() != QPaintEngine::Raster
++      || !engine->paintDevice() || engine->paintDevice()->devType() != QInternal::Image)
++  {
++    return false;
++  }
++  const QImage *target = static_cast<const QImage*>(engine->paintDevice());
++  const QTransform toDevice = painter->deviceTransform();
++  if (toDevice.type() > QTransform::TxScale || toDevice.m11() <= 0 || toDevice.m11() != toDevice.m22())
++    return false;
++  const double scale = toDevice.m11();
++
++  int underlined;
++  const QString plain = withoutMnemonics(text, alignment, &underlined);
++  if (plain.isEmpty() || plain.contains(QLatin1Char('\n')) || plain.isRightToLeft())
++    return false;
++
++  const QFont font(painter->font());
++  const double pixels = scale * (font.pixelSize() > 0 ? font.pixelSize()
++                                 : font.pointSizeF() * painter->device()->logicalDpiY() / 72.0);
++  const Line line = lineFor(plain, font, pixels, scale, underlined, widen);
++  const Mask &mask = line.mask;
++  if (mask.level.isEmpty())
++    return false;
++
++  /* on the baseline the painter itself would use, whole pixels so that the text is not blurred */
++  const QFontMetricsF metrics(font);
++  const QRect stock = painter->boundingRect(rect, alignment, text);
++  /* wrapped onto more lines than one */
++  if (stock.height() > 1.5 * metrics.height())
++    return false;
++  const QPointF origin = toDevice.map(QPointF(stock.left(), stock.top() + std::round(metrics.ascent())));
++  const int baseline = qRound(origin.y());
++  double left = origin.x();
++  if (alignment & Qt::AlignHCenter)
++    left = toDevice.map(QPointF(rect.x() + rect.width() / 2.0, 0)).x() - line.width / 2;
++  else if (alignment & Qt::AlignRight)
++    left = toDevice.map(QPointF(stock.right() + 1, 0)).x() - line.width;
++
++  const int fall = shadow.isValid() ? std::max(qRound(drop * scale), 0) : 0;
++  const QPoint corner(int(std::round(left)) - margin, baseline - line.ascent - margin);
++  const QRect box = QRect(corner, QSize(mask.width, mask.height + fall)) & target->rect();
++  if (box.isEmpty())
++    return true;
++
++  static double weights[256];
++  if (weights[255] == 0)
++  {
++    for (int level = 0; level < 256; ++level)
++      weights[level] = weightOf(level);
++  }
++  QImage patch = target->copy(box).convertToFormat(QImage::Format_ARGB32_Premultiplied);
++  const double opacity = painter->opacity();
++  auto paint = [&](int offset, const QColor &from, const QColor &to) {
++    for (int y = 0; y < box.height(); ++y)
++    {
++      /* the row of the letters that lands here */
++      const int row = box.y() + y - corner.y() - offset;
++      if (row < 0 || row >= mask.height)
++        continue;
++      double t = 0;
++      if (to.isValid() && mask.bottom > mask.top)
++        t = std::clamp((row + 0.5 - mask.top) / (mask.bottom - mask.top), 0.0, 1.0);
++      /* in 8 bit steps, as a gradient drawn into a picture would be */
++      auto step = [t](double a, double b) { return std::round((a + (b - a) * t) * 255) / 255; };
++      const QColor &end = to.isValid() ? to : from;
++      const double color[4] = {step(from.redF(), end.redF()), step(from.greenF(), end.greenF()),
++                               step(from.blueF(), end.blueF()), from.alphaF() * opacity};
++      QRgb *pixels = reinterpret_cast<QRgb*>(patch.scanLine(y));
++      const uchar *levels = mask.at(box.x() - corner.x(), row);
++      for (int x = 0; x < box.width(); ++x)
++        mix(pixels + x, levels + x * 3, weights, color);
++    }
++  };
++  if (shadow.isValid() && shadow.alpha() > 0)
++    paint(fall, shadow, QColor());
++  paint(0, top, bottom);
++
++  patch.setDevicePixelRatio(scale);
++  painter->save();
++  painter->setOpacity(1);
++  painter->setCompositionMode(QPainter::CompositionMode_Source);
++  painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
++  painter->drawImage(toDevice.inverted().map(QPointF(box.topLeft())), patch);
++  painter->restore();
++  return true;
++}
++
++}
+diff -ruN a/Kvantum/style/smoothtext.h b/Kvantum/style/smoothtext.h
+--- a/Kvantum/style/smoothtext.h
++++ b/Kvantum/style/smoothtext.h
+@@ -0,0 +1,41 @@
++/*
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef SMOOTHTEXT_H
++#define SMOOTHTEXT_H
++
++#include <QColor>
++#include <QRect>
++#include <QString>
++
++class QPainter;
++
++namespace Kvantum {
++
++/* Draws one line of text with heights fitted to whole pixels and each color
++   channel filtered on its own, mixed in gamma 2 with what is under it. With
++   "widen" its stems grow, as dark text on a light control wants. The fill
++   runs from "top" to "bottom" over the letters' own boxes and a valid
++   "shadow" is the same letters "drop" pixels lower.
++
++   Returns false and draws nothing when the painter's target cannot be read
++   back or a glyph has no outline, so that the caller draws the text itself. */
++bool drawSmoothText(QPainter *painter, const QRect &rect, int alignment,
++                    const QString &text, const QColor &top, const QColor &bottom,
++                    const QColor &shadow, int drop, bool widen);
++
++}
++
++#endif
+diff -ruN a/Kvantum/style/themeconfig/specs.h b/Kvantum/style/themeconfig/specs.h
+--- a/Kvantum/style/themeconfig/specs.h
++++ b/Kvantum/style/themeconfig/specs.h
+@@ -113,6 +113,8 @@
+   int default_button_pulse;
+   /* width of the ring around a text field being typed in, 0 for none */
+   int text_focus_ring;
++  /* text that widgets hand to the style on one line is drawn as smooth labels are */
++  bool smooth_item_text;
+   /* spread a header so that its interior meets its view frame if possible? */
+   bool spread_header;
+   /* enable mouse tracking in menubars? */
+@@ -424,6 +426,10 @@
+   QString toggleInactiveBottomColor;
+   QString disabledBottomColor;
+   QString disabledInactiveBottomColor;
++  /* widen stems and filter each color channel on its own? */
++  bool smoothText;
++  /* the states whose smooth text keeps its own stems, a bit for each state's number */
++  int smoothThin;
+   /* use bold font? */
+   bool boldFont;
+   /* the weight of the bold font (if any) */
+@@ -473,6 +479,8 @@
+ }
+ 
+ static inline void default_label_spec(label_spec &lspec) {
++  lspec.smoothText = false;
++  lspec.smoothThin = 0;
+   lspec.boldFont = false;
+   lspec.boldness = QFont::Bold;
+   lspec.italicFont = false;
+@@ -530,6 +538,7 @@
+   tspec.progressbar_busy_speed = 0;
+   tspec.default_button_pulse = 0;
+   tspec.text_focus_ring = 0;
++  tspec.smooth_item_text = false;
+   tspec.spread_header = false;
+   tspec.menubar_mouse_tracking = true;
+   tspec.hasCompositor = false;
+diff -ruN a/Kvantum/style/themeconfig/ThemeConfig.cpp b/Kvantum/style/themeconfig/ThemeConfig.cpp
+--- a/Kvantum/style/themeconfig/ThemeConfig.cpp
++++ b/Kvantum/style/themeconfig/ThemeConfig.cpp
+@@ -399,6 +399,23 @@
+       r.toggleInactiveColor = v.toString();
+     }
+ 
++    v = getValue(elementName,KSL("text.smooth"), i);
++    r.smoothText = v.toBool();
++    v = getValue(elementName,KSL("text.smooth.thin"), i);
++    if (v.isValid())
++    {
++      /* in the order of the states' numbers */
++      static const QStringList states = {KSL("disabled"), KSL("normal"), KSL("focus"),
++                                         KSL("press"), KSL("toggle")};
++      const QStringList thin = v.toStringList();
++      for (const QString &name : thin)
++      {
++        const int state = states.indexOf(name.trimmed());
++        if (state >= 0)
++          r.smoothThin |= 1 << state;
++      }
++    }
++
+     v = getValue(elementName,KSL("text.disabled.color"), i);
+     r.disabledColor = v.toString();
+     v = getValue(elementName,KSL("text.disabled.inactive.color"), i);
+@@ -904,6 +921,9 @@
+   v = getValue(KSL("General"),KSL("text_focus_ring"));
+   r.text_focus_ring = qBound(0,v.toInt(),8);
+ 
++  v = getValue(KSL("General"),KSL("smooth_item_text"));
++  r.smooth_item_text = v.toBool();
++
+   v = getValue(KSL("General"),KSL("spread_header"));
+   r.spread_header = v.toBool();
+ 

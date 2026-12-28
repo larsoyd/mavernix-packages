@@ -1,0 +1,82 @@
+diff --git a/Kvantum/style/Kvantum.cpp b/Kvantum/style/Kvantum.cpp
+index 7764f07..b061cbd 100644
+--- a/Kvantum/style/Kvantum.cpp
++++ b/Kvantum/style/Kvantum.cpp
+@@ -1713,6 +1713,12 @@ bool Style::hasSpinStepper(const QStyleOption *option, const QWidget *widget) co
+   return opt && opt->buttonSymbols != QAbstractSpinBox::NoButtons;
+ }
+ 
++/* from the edge of a spin box field to its text */
++int Style::spinFieldMargin() const
++{
++  return getFrameSpec(KSL("LineEdit")).left + getLabelSpec(KSL("LineEdit")).left;
++}
++
+ /* qt clears State_Active of a view without focus unless the view keeps the window's look */
+ static bool pickLooksFocused(const QStyleOption *option, const QWidget *widget)
+ {
+@@ -3393,7 +3399,10 @@ void Style::drawPrimitive(QStyle::PrimitiveElement element,
+           painter->save();
+           painter->setOpacity(1.0 - static_cast<qreal>(tspec_.reduce_menu_opacity)/100.0);
+         }
+-        if (!widget || !renderInterior(painter,r,fspec,ispec,ispec.element+"-normal")) // QML
++        if (!widget) // QML, its thinner margins leave a rim around the interior
++          painter->fillRect(r, standardPalette().color(QPalette::Window));
++        if (!(isLibreoffice_ && !widget)
++            && !renderInterior(painter,r,fspec,ispec,ispec.element+"-normal") && widget)
+           painter->fillRect(r, standardPalette().color(QPalette::Window));
+         renderFrame(painter,r,fspec,fspec.element+"-normal");
+         if (isTranslucent)
+@@ -11495,7 +11504,14 @@ void Style::drawComplexControl(QStyle::ComplexControl control,
+         qstyleoption_cast<const QStyleOptionSpinBox*>(option);
+ 
+       if (opt && hasSpinStepper(option,widget))
+-      { // the field is drawn by its line edit
++      { // the field is drawn by its line edit, QML has none
++        if (!widget && opt->frame && (opt->subControls & SC_SpinBoxFrame))
++        {
++          const int margin = spinFieldMargin();
++          QStyleOptionSpinBox o(*opt);
++          o.rect = subControlRect(CC_SpinBox,opt,SC_SpinBoxEditField,widget).adjusted(-margin,0,margin,0);
++          drawPrimitive(PE_PanelLineEdit,&o,painter,widget);
++        }
+         const QString inactive = isWidgetInactive(widget) ? KSL("-inactive") : QString();
+         for (const QStyle::SubControl part : {SC_SpinBoxUp, SC_SpinBoxDown})
+         {
+@@ -14509,7 +14525,9 @@ QSize Style::sizeFromContents(QStyle::ContentsType type,
+         else
+         {
+           /* the measure we used in CC_SpinBox at drawComplexControl() (for QML) */
+-          if (tspec_.vertical_spin_indicators || (!widget && opt->frame) || isKisSlider1)
++          if (!widget && hasSpinStepper(option,widget))
++            buttonWidth = 2*spinFieldMargin() + SPIN_STEPPER_GAP + tspec_.spin_stepper_width;
++          else if (tspec_.vertical_spin_indicators || (!widget && opt->frame) || isKisSlider1)
+             buttonWidth = tspec_.spin_button_width + qMin(fspec.right,3);
+           else
+             buttonWidth = 2*tspec_.spin_button_width + fspec1.right;
+@@ -16376,7 +16394,12 @@ QRect Style::subControlRect(QStyle::ComplexControl control,
+         QRect r;
+         switch (subControl) {
+           case SC_SpinBoxFrame : return option->rect;
+-          case SC_SpinBoxEditField : r = QRect(x, y, w-sw-SPIN_STEPPER_GAP, h); break;
++          case SC_SpinBoxEditField : {
++            // without a line edit the text goes right into this rectangle
++            const int margin = widget ? 0 : spinFieldMargin();
++            r = QRect(x+margin, y, w-sw-SPIN_STEPPER_GAP-2*margin, h);
++            break;
++          }
+           case SC_SpinBoxUp : r = QRect(x+w-sw, top, sw, sh/2); break;
+           case SC_SpinBoxDown : r = QRect(x+w-sw, top+sh/2, sw, sh-sh/2); break;
+           default : return QRect();
+diff --git a/Kvantum/style/Kvantum.h b/Kvantum/style/Kvantum.h
+index d82cc96..50c0481 100644
+--- a/Kvantum/style/Kvantum.h
++++ b/Kvantum/style/Kvantum.h
+@@ -373,6 +373,7 @@ class Style : public QCommonStyle {
+     bool isWidgetInactive(const QWidget *widget) const;
+ 
+     bool hasSpinStepper(const QStyleOption *option, const QWidget *widget) const;
++    int spinFieldMargin() const;
+     void followTextFocus(QWidget *now);
+     void giveTextSelectionColors(QWidget *widget) const;
+ 

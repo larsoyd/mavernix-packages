@@ -1,0 +1,14 @@
+--- a/src/plugins/platforms/wayland/qwaylandwindow.cpp
++++ b/src/plugins/platforms/wayland/qwaylandwindow.cpp
+@@ -1525,7 +1525,10 @@
+ {
+     if (mFractionalScale) {
+         qreal preferredScale = mFractionalScale->preferredScale().value_or(1.0);
+-        preferredScale = std::max<qreal>(1.0, preferredScale);
++        // painted windows keep their lines a pixel wide below 1, a scene graph drops them
++        static const bool flooredAtOne = qEnvironmentVariableIsSet("QT_WAYLAND_NO_SCALE_BELOW_ONE");
++        if (flooredAtOne || window()->surfaceType() != QSurface::RasterSurface)
++            preferredScale = std::max<qreal>(1.0, preferredScale);
+         Q_ASSERT(mViewport);
+         setScale(preferredScale);
+         return;

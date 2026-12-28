@@ -1,0 +1,21 @@
+--- a/src/plugins/platforms/wayland/qwaylanddnd.cpp
++++ b/src/plugins/platforms/wayland/qwaylanddnd.cpp
+@@ -37,7 +37,17 @@
+     QBasicDrag::startDrag();
+     QWaylandWindow *icon = static_cast<QWaylandWindow *>(shapedPixmapWindow()->handle());
+     if (m_display->currentInputDevice()->dataDevice()->startDrag(drag()->mimeData(), drag()->supportedActions(), icon)) {
+-        icon->addAttachOffset(-drag()->hotSpot());
++        // The icon was drawn and committed when it was shown, before start_drag, and may never
++        // attach another buffer, so send the hot spot with a commit of its own where possible.
++        const QPoint offset = -drag()->hotSpot();
++        ::wl_surface *surface = icon->wlSurface();
++        if (icon->isExposed() && surface
++            && wl_surface_get_version(surface) >= WL_SURFACE_OFFSET_SINCE_VERSION) {
++            wl_surface_offset(surface, offset.x(), offset.y());
++            icon->commit();
++        } else {
++            icon->addAttachOffset(offset);
++        }
+     } else {
+         // Cancelling immediately does not work, since the event loop for QDrag::exec is started
+         // after this function returns.

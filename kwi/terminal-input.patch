@@ -1,0 +1,392 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Sun, 27 Dec 2026 03:23:56 +0100
+Subject: [PATCH] Let keys send a text, clear the selection after copying and
+ show an arrow while a program has the mouse
+
+---
+ .../autotests/terminalinputtest.cpp           | 67 ++++++++++++++
+ libs/kwi-terminal/src/TerminalView.cpp        | 90 ++++++++++++++++++-
+ libs/kwi-terminal/src/TerminalView.h          | 21 +++++
+ src/declarative/Main.qml                      |  7 +-
+ src/declarative/TerminalPane.qml              |  1 +
+ src/settings/TerminalSettings.cpp             |  2 +
+ src/settings/kwi.kcfg                         |  4 +
+ 7 files changed, 188 insertions(+), 4 deletions(-)
+
+diff --git a/libs/kwi-terminal/autotests/terminalinputtest.cpp b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+index f22242e..c5ecf43 100644
+--- a/libs/kwi-terminal/autotests/terminalinputtest.cpp
++++ b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+@@ -33,6 +33,7 @@
+ #include <QQuickItem>
+ #include <QQuickWindow>
+ #include <QRectF>
++#include <QRegularExpression>
+ #include <QScopeGuard>
+ #include <QSignalSpy>
+ #include <QSizeF>
+@@ -190,6 +191,9 @@ private Q_SLOTS:
+     void rectangularSelectionOverridesMouseReporting();
+     void readOnlyBlocksInputButRepliesToTerminalQueries();
+     void copyOnSelectIsOptIn();
++    void keyTextsReplaceKeys();
++    void clearingTheSelection();
++    void pointerShapeFollowsMouseTracking();
+     void shiftClickExtendsSelection_data();
+     void shiftClickExtendsSelection();
+     void shiftClickAfterScrolling();
+@@ -957,6 +961,69 @@ void TerminalInputTest::copyOnSelectIsOptIn()
+     QCOMPARE(QGuiApplication::clipboard()->text(), QStringLiteral("beta"));
+ }
+ 
++// Configured keys send their own text, an empty one swallows the key and other keys keep theirs.
++void TerminalInputTest::keyTextsReplaceKeys()
++{
++    InputFixture fixture;
++    QVERIFY(fixture.start());
++    const auto control = Qt::ControlModifier;
++    const auto controlShift = Qt::ControlModifier | Qt::ShiftModifier;
++    fixture.key(QEvent::KeyPress, Qt::Key_C, control, QStringLiteral("\x03"));
++    QTRY_COMPARE(fixture.captured(), QByteArray("\x03"));
++
++    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("keyTexts entry is not a key and its text")));
++    fixture.view.setKeyTexts({QStringLiteral("Ctrl+C="), QStringLiteral("Ctrl+Shift+C=^C"), QStringLiteral("F5=a=b^?"), QStringLiteral("nonsense")});
++    fixture.key(QEvent::KeyPress, Qt::Key_C, control, QStringLiteral("\x03"));
++    fixture.key(QEvent::KeyRelease, Qt::Key_C, control);
++    fixture.key(QEvent::KeyPress, Qt::Key_C, controlShift, QStringLiteral("\x03"));
++    fixture.key(QEvent::KeyRelease, Qt::Key_C, controlShift);
++    fixture.key(QEvent::KeyPress, Qt::Key_F5, Qt::NoModifier);
++    fixture.key(QEvent::KeyPress, Qt::Key_X, Qt::NoModifier, QStringLiteral("x"));
++    QTRY_COMPARE(fixture.captured(), QByteArray("\x03\x03" "a=b\x7fx"));
++
++    fixture.session.setReadOnly(true);
++    fixture.key(QEvent::KeyPress, Qt::Key_C, controlShift, QStringLiteral("\x03"));
++    fixture.session.setReadOnly(false);
++    fixture.view.setKeyTexts({});
++    fixture.key(QEvent::KeyPress, Qt::Key_C, control, QStringLiteral("\x03"));
++    QTRY_COMPARE(fixture.captured(), QByteArray("\x03\x03" "a=b\x7fx\x03"));
++}
++
++void TerminalInputTest::clearingTheSelection()
++{
++    InputFixture fixture;
++    QVERIFY(fixture.start());
++    fixture.view.selectAll();
++    QVERIFY(fixture.view.selectedText().contains(QStringLiteral("READY")));
++    fixture.view.copy();
++    QVERIFY(!fixture.view.selectedText().isEmpty());
++    fixture.view.clearSelection();
++    QVERIFY(fixture.view.selectedText().isEmpty());
++    QVERIFY(QGuiApplication::clipboard()->text().contains(QStringLiteral("READY")));
++}
++
++// The text pointer shows where a drag selects text, and Shift takes the mouse back from the program.
++void TerminalInputTest::pointerShapeFollowsMouseTracking()
++{
++    InputFixture fixture;
++    QVERIFY(fixture.start());
++    const auto shape = [&](Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
++        QHoverEvent event{QEvent::HoverMove, fixture.position(), fixture.position(), fixture.position(), modifiers};
++        QCoreApplication::sendEvent(&fixture.view, &event);
++
++        return fixture.view.cursor().shape();
++    };
++    QCOMPARE(shape(), Qt::IBeamCursor);
++    fixture.session.feed("\x1b[?1000h\x1b[?1006h");
++    QCOMPARE(shape(), Qt::ArrowCursor);
++    QCOMPARE(shape(Qt::ShiftModifier), Qt::IBeamCursor);
++    fixture.session.setReadOnly(true);
++    QCOMPARE(shape(), Qt::IBeamCursor);
++    fixture.session.setReadOnly(false);
++    fixture.session.feed("\x1b[?1000l");
++    QCOMPARE(shape(), Qt::IBeamCursor);
++}
++
+ void TerminalInputTest::shiftClickExtendsSelection_data()
+ {
+     QTest::addColumn<bool>("reverse");
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index 634cd4f..1e5f5a2 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -30,6 +30,7 @@
+ #include <QInputMethod>
+ #include <QInputMethodEvent>
+ #include <QKeyEvent>
++#include <QKeySequence>
+ #include <QMimeData>
+ #include <QMouseEvent>
+ #include <QPalette>
+@@ -69,6 +70,23 @@ quint64 keyIdentity(const QKeyEvent *event)
+     return event->nativeScanCode() ? (quint64(1) << 32) | event->nativeScanCode() : quint64(event->key());
+ }
+ 
++QByteArray caretDecoded(const QString &text)
++{
++    const QByteArray encoded{text.toUtf8()};
++    QByteArray bytes;
++
++    for (qsizetype i = 0; i < encoded.size(); ++i) {
++        if (encoded[i] == '^' && i + 1 < encoded.size()) {
++            const char next{encoded[++i]};
++            bytes += next == '?' ? '\x7f' : char(next & 0x1f);
++        } else {
++            bytes += encoded[i];
++        }
++    }
++
++    return bytes;
++}
++
+ void copyDrag(QQuickItem *source, QMimeData *mime)
+ {
+     auto *drag = new QDrag(source->window() ? static_cast<QObject *>(source->window()) : source);
+@@ -601,6 +619,35 @@ void TerminalView::setCursorStyle(const QString &style)
+     Q_EMIT appearanceChanged();
+ }
+ 
++QStringList TerminalView::keyTexts() const
++{
++    return m_keyTexts;
++}
++
++void TerminalView::setKeyTexts(const QStringList &keyTexts)
++{
++    if (m_keyTexts == keyTexts) {
++        return;
++    }
++
++    m_keyTexts = keyTexts;
++    m_keyBytes.clear();
++
++    for (const QString &entry : keyTexts) {
++        const qsizetype separator{entry.indexOf(QLatin1Char('='), 1)};
++        const auto keys = QKeySequence::fromString(entry.left(separator), QKeySequence::PortableText);
++
++        if (separator < 0 || keys.count() != 1 || keys[0].key() == Qt::Key_unknown) {
++            qmlWarning(this) << "keyTexts entry is not a key and its text: " << entry;
++            continue;
++        }
++
++        m_keyBytes.insert(keys[0].toCombined(), caretDecoded(entry.mid(separator + 1)));
++    }
++
++    Q_EMIT keyTextsChanged();
++}
++
+ bool TerminalView::cursorBlinking() const
+ {
+     return m_cursorBlinking;
+@@ -906,6 +953,14 @@ void TerminalView::copy()
+     }
+ }
+ 
++void TerminalView::clearSelection()
++{
++    if (m_session && m_session->terminal()) {
++        m_session->terminal()->clearSelection();
++        refresh();
++    }
++}
++
+ void TerminalView::openLink()
+ {
+     if (m_hoveredLink.isValid() && !m_hoveredLink.scheme().isEmpty()) {
+@@ -1123,9 +1178,14 @@ void TerminalView::updateHoveredLink(std::optional<QPointF> position, Qt::Keyboa
+     }
+ 
+     const bool showHand{modifiers.testFlag(Qt::ControlModifier) && linkActivationAllowed(modifiers)};
+-    const auto shape = !link.isEmpty() && showHand ? Qt::PointingHandCursor
+-        : m_session && m_session->terminal()       ? m_session->terminal()->mouseCursorShape()
+-                                                   : Qt::IBeamCursor;
++    auto shape = !link.isEmpty() && showHand ? Qt::PointingHandCursor
++        : m_session && m_session->terminal() ? m_session->terminal()->mouseCursorShape()
++                                             : Qt::IBeamCursor;
++
++    // a drag selects no text while the program has the mouse
++    if (shape == Qt::IBeamCursor && shouldReportMouse(modifiers)) {
++        shape = Qt::ArrowCursor;
++    }
+ 
+     if (cursor().shape() != shape) {
+         setCursor(shape);
+@@ -1350,6 +1410,26 @@ void TerminalView::encodeKey(QKeyEvent *event)
+     event->accept();
+ }
+ 
++bool TerminalView::sendKeyText(QKeyEvent *event)
++{
++    const auto modifiers = event->modifiers() & ~Qt::KeypadModifier;
++    const auto bytes = m_keyBytes.constFind(QKeyCombination(modifiers, Qt::Key(event->key())).toCombined());
++
++    if (bytes == m_keyBytes.cend() || !m_session || !m_session->terminal()) {
++        return false;
++    }
++
++    if (!bytes->isEmpty() && m_session->send(*bytes)) {
++        m_session->terminal()->scrollBottom();
++        clearSelection();
++    }
++
++    resetCursorBlink();
++    event->accept();
++
++    return true;
++}
++
+ bool TerminalView::keyboardSelectionMode() const
+ {
+     return m_keyboardSelectionMode;
+@@ -1525,6 +1605,10 @@ void TerminalView::keyPressEvent(QKeyEvent *event)
+         updateHoveredLink(m_hoverPosition, event->modifiers());
+     }
+ 
++    if (sendKeyText(event)) {
++        return;
++    }
++
+     if (m_session) {
+         m_pressedKeys.insert(keyIdentity(event));
+     }
+diff --git a/libs/kwi-terminal/src/TerminalView.h b/libs/kwi-terminal/src/TerminalView.h
+index 610d400..ee8bc0b 100644
+--- a/libs/kwi-terminal/src/TerminalView.h
++++ b/libs/kwi-terminal/src/TerminalView.h
+@@ -7,6 +7,7 @@
+ #include "kwiterminal_export.h"
+ #include <QColor>
+ #include <QFont>
++#include <QHash>
+ #include <QInputMethodEvent>
+ #include <QList>
+ #include <QPoint>
+@@ -18,6 +19,7 @@
+ #include <QSet>
+ #include <QSizeF>
+ #include <QString>
++#include <QStringList>
+ #include <QTimer>
+ #include <QUrl>
+ #include <QVariant>
+@@ -172,6 +174,13 @@ class KWI_TERMINAL_EXPORT TerminalView : public QQuickItem
+      * process can override this through escape sequences.
+      */
+     Q_PROPERTY(bool cursorBlinking READ cursorBlinking WRITE setCursorBlinking NOTIFY appearanceChanged)
++    /*!
++     * \qmlproperty list<string> TerminalView::keyTexts
++     *
++     * Keys that send a text of their own, each as \c {Ctrl+Shift+C=^C}. A caret makes a control
++     * character of the next one, and a key without a text sends nothing.
++     */
++    Q_PROPERTY(QStringList keyTexts READ keyTexts WRITE setKeyTexts NOTIFY keyTextsChanged)
+     /*!
+      * \qmlproperty bool TerminalView::confirmMultilinePaste
+      * Whether a paste containing a newline or carriage return emits
+@@ -325,6 +334,8 @@ public:
+     void setBackgroundOpacity(qreal opacity);
+     [[nodiscard]] QString cursorStyle() const;
+     void setCursorStyle(const QString &style);
++    [[nodiscard]] QStringList keyTexts() const;
++    void setKeyTexts(const QStringList &keyTexts);
+     [[nodiscard]] bool cursorBlinking() const;
+     void setCursorBlinking(bool blinking);
+     [[nodiscard]] bool requireCtrlForLinks() const;
+@@ -370,6 +381,12 @@ public:
+      * clipboard unchanged.
+      */
+     Q_INVOKABLE void copy();
++    /*!
++     * \qmlmethod void TerminalView::clearSelection()
++     *
++     * Deselects the selected text.
++     */
++    Q_INVOKABLE void clearSelection();
+     /*!
+      * \qmlmethod bool TerminalView::copyCommandOutput()
+      * Copies the latest command's output to the clipboard, using shell integration
+@@ -484,6 +501,7 @@ Q_SIGNALS:
+     void backgroundOpacityChanged();
+     void confirmMultilinePasteChanged();
+     void copyOnSelectChanged();
++    void keyTextsChanged();
+     void requireCtrlForLinksChanged();
+     void selectionChanged();
+     void searchStatusChanged();
+@@ -567,6 +585,7 @@ private:
+ 
+     void resetPreedit();
+     void encodeKey(QKeyEvent *event);
++    bool sendKeyText(QKeyEvent *event);
+     void showContextMenu();
+     bool handleSelectionKey(QKeyEvent *event);
+     [[nodiscard]] QPoint cellAt(QPointF position) const;
+@@ -596,6 +615,8 @@ private:
+     bool m_boldFontEnabled{true};
+     bool m_boldIsBright{false};
+     QString m_cursorStyle{QStringLiteral("block")};
++    QStringList m_keyTexts;
++    QHash<int, QByteArray> m_keyBytes;
+ 
+     TerminalSearch *m_search;
+     QRegion m_searchMatches;
+diff --git a/src/declarative/Main.qml b/src/declarative/Main.qml
+index c46a415..6c2bbef 100644
+--- a/src/declarative/Main.qml
++++ b/src/declarative/Main.qml
+@@ -382,7 +382,12 @@ Kirigami.ApplicationWindow {
+         AC.ActionCollection.action: "copy"
+         enabled: root.terminalActionsEnabled && root.terminal.hasSelection
+ 
+-        onTriggered: root.terminal.copy()
++        onTriggered: {
++            root.terminal.copy();
++
++            if (root.appSettings.clearSelectionAfterCopy)
++                root.terminal.clearSelection();
++        }
+     }
+ 
+     Kirigami.Action {
+diff --git a/src/declarative/TerminalPane.qml b/src/declarative/TerminalPane.qml
+index dfe5a37..5be5531 100644
+--- a/src/declarative/TerminalPane.qml
++++ b/src/declarative/TerminalPane.qml
+@@ -27,5 +27,6 @@ TerminalComponents.Terminal {
+     view.cursorBlinking: settings ? settings.cursorBlinking : false
+     view.confirmMultilinePaste: settings ? settings.confirmMultilinePaste : true
+     view.copyOnSelect: settings ? settings.copyOnSelect : false
++    view.keyTexts: settings ? settings.keyTexts : []
+     view.requireCtrlForLinks: settings ? settings.requireCtrlForLinks : true
+ }
+diff --git a/src/settings/TerminalSettings.cpp b/src/settings/TerminalSettings.cpp
+index 54b3152..4d99dd8 100644
+--- a/src/settings/TerminalSettings.cpp
++++ b/src/settings/TerminalSettings.cpp
+@@ -88,6 +88,8 @@ TerminalSettings::TerminalSettings(QObject *parent)
+                                 &TerminalPreferences::confirmCloseRunningChanged,
+                                 &TerminalPreferences::confirmMultilinePasteChanged,
+                                 &TerminalPreferences::copyOnSelectChanged,
++                                &TerminalPreferences::clearSelectionAfterCopyChanged,
++                                &TerminalPreferences::keyTextsChanged,
+                                 &TerminalPreferences::requireCtrlForLinksChanged};
+ 
+     for (const auto signal : changeSignals) {
+diff --git a/src/settings/kwi.kcfg b/src/settings/kwi.kcfg
+index 3ea123d..3353931 100644
+--- a/src/settings/kwi.kcfg
++++ b/src/settings/kwi.kcfg
+@@ -107,6 +107,10 @@
+         <entry name="copyOnSelect" key="CopyOnSelect" type="Bool">
+             <default>false</default>
+         </entry>
++        <entry name="clearSelectionAfterCopy" key="ClearSelectionAfterCopy" type="Bool">
++            <default>false</default>
++        </entry>
++        <entry name="keyTexts" key="KeyTexts" type="StringList"/>
+         <entry name="requireCtrlForLinks" key="RequireCtrlForLinks" type="Bool">
+             <default>true</default>
+         </entry>
+-- 
+2.98.0
+

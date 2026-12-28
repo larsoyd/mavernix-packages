@@ -1,0 +1,259 @@
+--- a/src/render.cpp
++++ b/src/render.cpp
+@@ -421,6 +421,9 @@
+     return size;
+ }
+ 
++// one pixel that stands in when a first buffer is refused, so there is always something to draw to
++static wlr_buffer *spare_buffer;
++
+ wf::buffer_reallocation_result_t wf::auxilliary_buffer_t::allocate(wf::dimensions_t size, float scale,
+     buffer_allocation_hints_t hints)
+ {
+@@ -438,8 +441,6 @@
+         return buffer_reallocation_result_t::SAME;
+     }
+ 
+-    free();
+-
+     auto renderer = wf::get_core().renderer;
+     auto format   = choose_format(renderer, hints);
+     if (!format)
+@@ -448,25 +449,39 @@
+         return buffer_reallocation_result_t::FAILED;
+     }
+ 
+-    buffer.buffer = wlr_allocator_create_buffer(wf::get_core_impl().allocator, size.width,
++    if (!spare_buffer)
++    {
++        spare_buffer = wlr_allocator_create_buffer(wf::get_core_impl().allocator, 1, 1, format);
++    }
++
++    auto fresh = wlr_allocator_create_buffer(wf::get_core_impl().allocator, size.width,
+         size.height, format);
+ 
+-    if (!buffer.buffer)
++    if (!fresh)
+     {
+         // On some systems, we may not be able to allocate very big buffers, so try to allocate a smaller
+         // size instead.
+-        size = sanitize_buffer_size(size, FALLBACK_MAX_BUFFER_SIZE);
+-        buffer.buffer = wlr_allocator_create_buffer(wf::get_core_impl().allocator, size.width,
++        size  = sanitize_buffer_size(size, FALLBACK_MAX_BUFFER_SIZE);
++        fresh = wlr_allocator_create_buffer(wf::get_core_impl().allocator, size.width,
+             size.height, format);
+     }
+ 
+-    if (!buffer.buffer)
++    if (!fresh)
+     {
++        // the old buffer stays so callers that do not check still have one to draw to
+         LOGE("Failed to allocate auxilliary buffer! Size ", size, " format ", format->format);
++        if (!buffer.buffer && spare_buffer)
++        {
++            buffer.buffer = wlr_buffer_lock(spare_buffer);
++            buffer.size   = {1, 1};
++        }
++
+         return buffer_reallocation_result_t::FAILED;
+     }
+ 
+-    buffer.size = size;
++    free();
++    buffer.buffer = fresh;
++    buffer.size   = size;
+     return buffer_reallocation_result_t::REALLOCATED;
+ }
+ 
+@@ -479,7 +494,10 @@
+ 
+     texture = NULL;
+ 
+-    if (buffer.get_buffer())
++    if (buffer.get_buffer() == spare_buffer)
++    {
++        wlr_buffer_unlock(spare_buffer);
++    } else if (buffer.get_buffer())
+     {
+         wlr_buffer_drop(buffer.get_buffer());
+     }
+--- a/plugins/blur/blur-base.cpp
++++ b/plugins/blur/blur-base.cpp
+@@ -112,7 +112,11 @@
+     width  = std::max(width, 1);
+     height = std::max(height, 1);
+ 
+-    out.allocate({width, height});
++    if (refused || (out.allocate({width, height}) == wf::buffer_reallocation_result_t::FAILED))
++    {
++        refused = true;
++        return;
++    }
+ 
+     GLuint tex_id = wf::gles_texture_t::from_aux(in).tex_id;
+ 
+@@ -171,7 +175,11 @@
+     subbox = sanitize(subbox, degrade_opt, source_box);
+     int degraded_width  = subbox.width / degrade_opt;
+     int degraded_height = subbox.height / degrade_opt;
+-    result.allocate({degraded_width, degraded_height});
++    if (result.allocate({degraded_width, degraded_height}) == wf::buffer_reallocation_result_t::FAILED)
++    {
++        refused = true;
++        return subbox;
++    }
+ 
+     GLuint src_fb = wf::gles::ensure_render_buffer_fb_id(source);
+     GLuint dst_fb = wf::gles::ensure_render_buffer_fb_id(result.get_renderbuffer());
+@@ -187,15 +195,20 @@
+     return subbox;
+ }
+ 
+-void wf_blur_base::prepare_blur(const wf::render_target_t& target_fb, const wf::regionf_t& damage)
++bool wf_blur_base::prepare_blur(const wf::render_target_t& target_fb, const wf::regionf_t& damage)
+ {
+     if (damage.empty())
+     {
+-        return;
++        return fb[0].get_buffer();
+     }
+ 
++    refused = false;
+     int degrade     = degrade_opt;
+     auto damage_box = copy_region(fb[0], target_fb, damage);
++    if (refused)
++    {
++        return false;
++    }
+ 
+     /* As an optimization, we create a region that blur can use
+      * to perform minimal rendering required to blur. We start
+@@ -215,6 +228,7 @@
+     }
+ 
+     prepared_geometry = wf::from_integer_box(damage_box);
++    return !refused;
+ }
+ 
+ static wf::pointf_t get_center(wf::geometry_t g)
+--- a/plugins/blur/blur.cpp
++++ b/plugins/blur/blur.cpp
+@@ -170,7 +170,20 @@
+         // Actual region which will be repainted by this render instance.
+         wf::regionf_t we_repaint = padded_region;
+ 
+-        this->saved_pixels   = self->acquire_saved_pixel_buffer();
++        this->saved_pixels = self->acquire_saved_pixel_buffer();
++        if (saved_pixels->pixels.allocate(target.get_size()) == wf::buffer_reallocation_result_t::FAILED)
++        {
++            // no room to keep the padded pixels, so this frame goes without blur
++            self->release_saved_pixel_buffer(saved_pixels);
++            saved_pixels = NULL;
++            for (auto& ch : this->children)
++            {
++                ch->schedule_instructions(instructions, target, damage);
++            }
++
++            return;
++        }
++
+         saved_pixels->region =
+             target.framebuffer_region_from_geometry_region(padded_region) ^
+             target.framebuffer_region_from_geometry_region(damage);
+@@ -178,8 +191,6 @@
+         // Nodes below should re-render the padded areas so that we can sample from them
+         damage |= padded_region;
+ 
+-        saved_pixels->pixels.allocate(target.get_size());
+-
+         wf::gles::run_in_context_if_gles([&]
+         {
+             GLuint target_fb = wf::gles::ensure_render_buffer_fb_id(target);
+@@ -209,22 +220,13 @@
+     void render(const wf::scene::render_instruction_t& data) override
+     {
+         auto bounding_box = self->get_bounding_box();
+-        data.pass->custom_gles_subpass([&]
+-        {
+-            wf::dimensionsf_t render_size;
+-            auto contents = get_texture(data.target.scale, &render_size);
+-
+-            auto tex = wf::gles_texture_t{contents};
+-            if (!data.damage.empty())
+-            {
+-                auto translucent_damage = calculate_translucent_damage(data.target, data.damage);
+-                self->provider()->prepare_blur(data.target, translucent_damage);
+-
+-                wf::geometry_t render_geometry = wf::construct_box(wf::origin(bounding_box), render_size);
+-                render_geometry = data.target.aligned_geometry_from_geometry_box(render_geometry);
+-                self->provider()->render(tex, render_geometry, data.damage, data.target, data.target);
+-            }
++        wf::dimensionsf_t render_size;
++        std::shared_ptr<wf::texture_t> contents;
++        wf::geometry_t render_geometry;
++        bool drawn = data.damage.empty();
+ 
++        auto restore_saved_pixels = [&]
++        {
+             GL_CALL(glDisable(GL_SCISSOR_TEST));
+ 
+             GLuint saved_fb = wf::gles::ensure_render_buffer_fb_id(saved_pixels->pixels.get_renderbuffer());
+@@ -250,7 +252,36 @@
+             saved_pixels->region.clear();
+             self->release_saved_pixel_buffer(saved_pixels);
+             saved_pixels = NULL;
++        };
++
++        data.pass->custom_gles_subpass([&]
++        {
++            contents = get_texture(data.target.scale, &render_size);
++            render_geometry = wf::construct_box(wf::origin(bounding_box), render_size);
++            render_geometry = data.target.aligned_geometry_from_geometry_box(render_geometry);
++            if (!drawn)
++            {
++                auto translucent_damage = calculate_translucent_damage(data.target, data.damage);
++                drawn = self->provider()->prepare_blur(data.target, translucent_damage);
++                if (drawn)
++                {
++                    self->provider()->render(wf::gles_texture_t{contents}, render_geometry, data.damage,
++                        data.target, data.target);
++                }
++            }
++
++            if (drawn)
++            {
++                restore_saved_pixels();
++            }
+         });
++
++        if (!drawn)
++        {
++            // the blur buffers were refused, the view is drawn plain for this frame
++            data.pass->add_texture(contents, data.target, render_geometry, data.damage);
++            data.pass->custom_gles_subpass(restore_saved_pixels);
++        }
+     }
+ 
+     direct_scanout try_scanout(wf::output_t *output) override
+--- a/plugins/blur/blur.hpp
++++ b/plugins/blur/blur.hpp
+@@ -95,6 +95,8 @@
+      * destructor */
+     wf::auxilliary_buffer_t fb[2];
+     wf::geometry_t prepared_geometry;
++    /* a buffer could not be had, so this frame has no blurred background */
++    bool refused = false;
+ 
+     /* the program created by the given algorithm, cleaned up in base destructor */
+     OpenGL::program_t program[2];
+@@ -138,8 +140,9 @@
+      *
+      * @param target_fb A render target containing the background to be blurred.
+      * @param damage    The region to be blurred.
++     * @return false when there is no blurred background to render with.
+      */
+-    void prepare_blur(const wf::render_target_t& target_fb, const wf::regionf_t& damage);
++    bool prepare_blur(const wf::render_target_t& target_fb, const wf::regionf_t& damage);
+ 
+     /**
+      * Render a view with a blended background as prepared from @prepare_blur.

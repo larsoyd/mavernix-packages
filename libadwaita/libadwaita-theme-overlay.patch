@@ -1,0 +1,121 @@
+diff --git a/src/adw-style-manager.c b/src/adw-style-manager.c
+index daa4e8b..4018ce9 100644
+--- a/src/adw-style-manager.c
++++ b/src/adw-style-manager.c
+@@ -68,6 +68,7 @@ struct _AdwStyleManager
+   GtkCssProvider *provider;
+   GtkCssProvider *accent_provider;
+   GtkCssProvider *fonts_provider;
++  GtkCssProvider *theme_provider;
+ 
+   AdwColorScheme color_scheme;
+   gboolean dark;
+@@ -441,6 +442,45 @@ notify_high_contrast_cb (AdwStyleManager *self)
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_HIGH_CONTRAST]);
+ }
+ 
++static char *
++find_theme_overlay_css (const char *gtk_theme)
++{
++  const char *colon;
++  char *name;
++  const char *const *dirs;
++  char *path;
++
++  if (!gtk_theme || !*gtk_theme)
++    return NULL;
++
++  colon = strchr (gtk_theme, ':');
++  name = colon ? g_strndup (gtk_theme, colon - gtk_theme) : g_strdup (gtk_theme);
++  if (!*name || strchr (name, '/') || strstr (name, "..")) {
++    g_free (name);
++    return NULL;
++  }
++
++  path = g_build_filename (g_get_user_data_dir (), "themes", name, "gtk-4.0", "libadwaita.css", NULL);
++  if (g_file_test (path, G_FILE_TEST_IS_REGULAR)) {
++    g_free (name);
++    return path;
++  }
++  g_free (path);
++
++  dirs = g_get_system_data_dirs ();
++  for (gsize i = 0; dirs && dirs[i]; i++) {
++    path = g_build_filename (dirs[i], "themes", name, "gtk-4.0", "libadwaita.css", NULL);
++    if (g_file_test (path, G_FILE_TEST_IS_REGULAR)) {
++      g_free (name);
++      return path;
++    }
++    g_free (path);
++  }
++
++  g_free (name);
++  return NULL;
++}
++
+ static void
+ adw_style_manager_constructed (GObject *object)
+ {
+@@ -449,29 +489,47 @@ adw_style_manager_constructed (GObject *object)
+   G_OBJECT_CLASS (adw_style_manager_parent_class)->constructed (object);
+ 
+   if (self->display) {
++    const char *gtk_theme = g_getenv ("GTK_THEME");
++    char *overlay_css = gtk_theme ? find_theme_overlay_css (gtk_theme) : NULL;
++
+     self->gtk_settings = gtk_settings_get_for_display (self->display);
+ 
+-    if (!adw_is_granite_present () && !g_getenv ("GTK_THEME")) {
+-      g_object_set (self->gtk_settings,
+-                    "gtk-theme-name", "Adwaita-empty",
+-                    NULL);
++    if (!adw_is_granite_present () && (!gtk_theme || overlay_css)) {
++      guint base_priority = overlay_css ? GTK_STYLE_PROVIDER_PRIORITY_SETTINGS + 1
++                                        : GTK_STYLE_PROVIDER_PRIORITY_THEME;
++
++      if (!gtk_theme) {
++        g_object_set (self->gtk_settings,
++                      "gtk-theme-name", "Adwaita-empty",
++                      NULL);
++      }
+ 
+       self->provider = gtk_css_provider_new ();
+       gtk_style_context_add_provider_for_display (self->display,
+                                                   GTK_STYLE_PROVIDER (self->provider),
+-                                                  GTK_STYLE_PROVIDER_PRIORITY_THEME);
++                                                  base_priority);
+ 
+       self->accent_provider = gtk_css_provider_new ();
+       gtk_style_context_add_provider_for_display (self->display,
+                                                   GTK_STYLE_PROVIDER (self->accent_provider),
+-                                                  GTK_STYLE_PROVIDER_PRIORITY_THEME);
++                                                  base_priority);
+ 
+       self->fonts_provider = gtk_css_provider_new ();
+       gtk_style_context_add_provider_for_display (self->display,
+                                                   GTK_STYLE_PROVIDER (self->fonts_provider),
+-                                                  GTK_STYLE_PROVIDER_PRIORITY_THEME);
++                                                  base_priority);
++
++      if (overlay_css) {
++        self->theme_provider = gtk_css_provider_new ();
++        gtk_css_provider_load_from_path (self->theme_provider, overlay_css);
++        gtk_style_context_add_provider_for_display (self->display,
++                                                    GTK_STYLE_PROVIDER (self->theme_provider),
++                                                    base_priority + 1);
++      }
+     }
+ 
++    g_free (overlay_css);
++
+     self->animations_provider = gtk_css_provider_new ();
+     gtk_css_provider_load_from_string (self->animations_provider,
+                                        "* { transition: none; }");
+@@ -546,6 +604,7 @@ adw_style_manager_dispose (GObject *object)
+   g_clear_object (&self->animations_provider);
+   g_clear_object (&self->accent_provider);
+   g_clear_object (&self->fonts_provider);
++  g_clear_object (&self->theme_provider);
+   g_clear_pointer (&self->document_font_name, g_free);
+   g_clear_pointer (&self->monospace_font_name, g_free);
+ 

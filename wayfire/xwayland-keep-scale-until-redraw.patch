@@ -1,0 +1,74 @@
+diff --git a/src/view/xwayland/xwayland-toplevel.cpp b/src/view/xwayland/xwayland-toplevel.cpp
+index 074d1ef2..213c6c13 100644
+--- a/src/view/xwayland/xwayland-toplevel.cpp
++++ b/src/view/xwayland/xwayland-toplevel.cpp
+@@ -53,6 +53,7 @@ void wf::xw::xwayland_toplevel_t::set_main_surface(
+         _current.geometry.height   = size.height;
+         _committed.geometry.height = size.height;
+         main_surface->set_scale(output_scale);
++        buffer_scale = output_scale;
+     }
+ }
+ 
+@@ -85,9 +86,11 @@ void wf::xw::xwayland_toplevel_t::update_output(wf::output_t *output)
+         this->output_scale  = 1.0;
+     }
+ 
+-    if (main_surface)
++    // a mapped window keeps its old scale until it draws at the new size
++    if (main_surface && !pending().mapped)
+     {
+         main_surface->set_scale(output_scale);
++        buffer_scale = output_scale;
+     }
+ 
+     if (pending().mapped)
+@@ -314,6 +317,13 @@ void wf::xw::xwayland_toplevel_t::apply_pending_state()
+ 
+     if (main_surface)
+     {
++        const float scale = current_buffer_scale();
++        if (scale != buffer_scale)
++        {
++            main_surface->set_scale(scale);
++            buffer_scale = scale;
++        }
++
+         main_surface->apply_state(std::move(pending_state));
+     }
+ }
+@@ -342,6 +352,14 @@ wf::dimensions_t wf::xw::xwayland_toplevel_t::get_current_xw_size()
+     return size;
+ }
+ 
++float wf::xw::xwayland_toplevel_t::current_buffer_scale()
++{
++    // until the client draws at the size asked for, its buffer is still at the old output scale
++    auto surf = main_surface->get_surface();
++    const bool drawn_at_size = xw && (surf->current.width == xw->width) && (surf->current.height == xw->height);
++    return drawn_at_size ? output_scale : buffer_scale;
++}
++
+ wf::dimensions_t wf::xw::xwayland_toplevel_t::get_min_size()
+ {
+     if (xw && xw->size_hints)
+diff --git a/src/view/xwayland/xwayland-toplevel.hpp b/src/view/xwayland/xwayland-toplevel.hpp
+index 470ba3e2..3f027b27 100644
+--- a/src/view/xwayland/xwayland-toplevel.hpp
++++ b/src/view/xwayland/xwayland-toplevel.hpp
+@@ -46,6 +46,7 @@ class xwayland_toplevel_t : public wf::toplevel_t, public std::enable_shared_fro
+ 
+     void apply_pending_state();
+     wf::dimensions_t get_current_xw_size();
++    float current_buffer_scale();
+ 
+     wf::wl_listener_wrapper on_surface_commit;
+     wf::wl_listener_wrapper on_xw_destroy;
+@@ -53,6 +54,7 @@ class xwayland_toplevel_t : public wf::toplevel_t, public std::enable_shared_fro
+ 
+     wlr_xwayland_surface *xw;
+     float output_scale = 1.0;
++    float buffer_scale = 1.0;
+     wf::pointf_t output_offset = {0, 0};
+     void handle_surface_commit();
+ 

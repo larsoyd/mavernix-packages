@@ -1,0 +1,12 @@
+diff --git a/src/corelib/animation/qabstractanimation.cpp b/src/corelib/animation/qabstractanimation.cpp
+--- a/src/corelib/animation/qabstractanimation.cpp
++++ b/src/corelib/animation/qabstractanimation.cpp
+@@ -125,7 +125,7 @@
+ 
+ #include <QtCore/q26numeric.h>
+ 
+-#define DEFAULT_TIMER_INTERVAL 16
++#define DEFAULT_TIMER_INTERVAL 4
+ #define PAUSE_TIMER_COARSE_THRESHOLD 2000
+ 
+ QT_BEGIN_NAMESPACE

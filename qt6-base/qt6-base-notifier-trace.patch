@@ -1,0 +1,45 @@
+--- a/src/corelib/kernel/qsocketnotifier.cpp
++++ b/src/corelib/kernel/qsocketnotifier.cpp
+@@ -14,6 +14,9 @@
+ #include "qmetatype.h"
+ 
+ #include "qobject_p.h"
++
++#include <execinfo.h>
++#include <pthread.h>
+ #include <private/qthread_p.h>
+ 
+ #include <QtCore/QLoggingCategory>
+@@ -278,6 +281,23 @@
+     \sa isEnabled(), activated()
+ */
+ 
++static void warnWrongThread(const QSocketNotifier *notifier, bool enable)
++{
++    char name[16] = "";
++    pthread_getname_np(pthread_self(), name, sizeof(name));
++    void *frames[32];
++    const int count = backtrace(frames, 32);
++    char **symbols = backtrace_symbols(frames, count);
++    QByteArray trace;
++    for (int i = 0; symbols && i < count; ++i)
++        trace.append(symbols[i]).append(" | ");
++    free(symbols);
++    const QObject *owner = notifier->parent();
++    qWarning("QSocketNotifier: Socket notifiers cannot be enabled or disabled from another thread "
++             "fd=%lld enable=%d parent=%s thread=%s trace=%s", qlonglong(notifier->socket()), enable,
++             owner ? owner->metaObject()->className() : "none", name, trace.constData());
++}
++
+ void QSocketNotifier::setEnabled(bool enable)
+ {
+     Q_D(QSocketNotifier);
+@@ -293,7 +313,7 @@
+     if (!thisThreadData->hasEventDispatcher()) // perhaps application/thread is shutting down
+         return;
+     if (thisThreadData->threadId != QThread::currentThreadId()) {
+-        qWarning("QSocketNotifier: Socket notifiers cannot be enabled or disabled from another thread");
++        warnWrongThread(this, enable);
+         return;
+     }
+     if (d->snenabled)

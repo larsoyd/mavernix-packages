@@ -1,0 +1,23 @@
+--- a/plugins/single_plugins/resize.cpp
++++ b/plugins/single_plugins/resize.cpp
+@@ -222,6 +222,8 @@
+             return false;
+         }
+ 
++        // taking the grab can warp the cursor to a locked pointer hint and send motion before setup
++        this->view = nullptr;
+         input_grab->set_wants_raw_input(true);
+         input_grab->grab_input(wf::scene::layer::OVERLAY);
+ 
+@@ -368,6 +370,11 @@
+ 
+     void input_motion()
+     {
++        if (!view)
++        {
++            return;
++        }
++
+         auto input = get_input_coords();
+         int dx     = (int)input.x - (int)grab_start.x;
+         int dy     = (int)input.y - (int)grab_start.y;

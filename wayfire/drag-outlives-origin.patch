@@ -1,0 +1,104 @@
+--- a/src/core/seat/pointer.cpp
++++ b/src/core/seat/pointer.cpp
+@@ -26,7 +26,13 @@ wf::pointer_t::pointer_t(nonstd::observer_ptr<wf::input_manager_t> input,
+ 
+         if (grabbed_node && !is_grabbed_node_alive(grabbed_node))
+         {
+-            grab_surface(nullptr);
++            if (pointer_drag_active())
++            {
++                keep_drag_without_origin();
++            } else
++            {
++                grab_surface(nullptr);
++            }
+         }
+ 
+         update_cursor_position(get_current_time());
+@@ -119,9 +125,33 @@ void wf::pointer_t::send_leave_to_focus(wf::scene::node_ptr old_focus)
+ 
+         old_focus->pointer_interaction().handle_pointer_leave(input_grab_kind_t::NONE);
+         this->last_focus_coords = {};
++    } else if (pointer_drag_active())
++    {
++        // a drag that lost its origin has no node to take the forced release that ends it
++        for (auto button : std::multiset<uint32_t>(currently_sent_buttons))
++        {
++            LOGC(POINTER, "force-release button into the drag ", button);
++            wlr_seat_pointer_notify_button(seat->seat, wf::get_current_time(), button,
++                WL_POINTER_BUTTON_STATE_RELEASED);
++        }
+     }
+ }
+ 
++bool wf::pointer_t::pointer_drag_active() const
++{
++    auto drag = seat->priv->active_drag;
++    return drag && (drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_POINTER);
++}
++
++void wf::pointer_t::keep_drag_without_origin()
++{
++    // no forced release, the drag would read it as the drop
++    LOGC(POINTER, "drag lost its origin ", grabbed_node.get());
++    cursor_focus = nullptr;
++    last_focus_coords = {};
++    set_grab(nullptr, input_grab_kind_t::NONE);
++}
++
+ void wf::pointer_t::transfer_grab(scene::node_ptr node)
+ {
+     if (node == cursor_focus)
+@@ -177,13 +207,14 @@ void wf::pointer_t::retarget_grab(wf::scene::node_ptr node, input_grab_kind_t ki
+ bool wf::pointer_t::maybe_retarget_grab(nonstd::observer_ptr<wf::scene::node_t> new_focus,
+     input_grab_kind_t kind)
+ {
+-    if (!grabbed_node || !new_focus || (grabbed_node.get() == new_focus.get()))
++    if (!new_focus || (grabbed_node.get() == new_focus.get()) || (!grabbed_node && !pointer_drag_active()))
+     {
+         return false;
+     }
+ 
+-    auto gc = wf::get_core().get_cursor_position();
+-    if (!grabbed_node->pointer_interaction().can_retarget_pointer_grab(kind, new_focus, gc))
++    auto gc    = wf::get_core().get_cursor_position();
++    auto asked = grabbed_node ? grabbed_node.get() : new_focus.get();
++    if (!asked->pointer_interaction().can_retarget_pointer_grab(kind, new_focus, gc))
+     {
+         return false;
+     }
+@@ -265,7 +296,7 @@ wf::input_grab_kind_t wf::pointer_t::get_current_grab_kind() const
+ {
+     if (!grabbed_node)
+     {
+-        return input_grab_kind_t::NONE;
++        return pointer_drag_active() ? input_grab_kind_t::DND : input_grab_kind_t::NONE;
+     }
+ 
+     if ((current_grab_kind == input_grab_kind_t::IMPLICIT) && seat->priv->is_drag_active())
+@@ -360,6 +391,12 @@ void wf::pointer_t::send_button(wlr_pointer_button_event *ev, bool has_binding)
+             // Ignore buttons which the client has not received.
+             // These are potentially buttons which were grabbed.
+         }
++    } else if (pointer_drag_active() && (ev->state == WL_POINTER_BUTTON_STATE_RELEASED) &&
++               currently_sent_buttons.count(ev->button))
++    {
++        LOGC(POINTER, "button release ends a drag over nothing ", ev->button);
++        currently_sent_buttons.erase(currently_sent_buttons.find(ev->button));
++        wlr_seat_pointer_notify_button(seat->seat, ev->time_msec, ev->button, ev->state);
+     } else
+     {
+         LOGC(POINTER, "ignoring button event (null focus) ", ev->button, " ", ev->state);
+--- a/src/core/seat/pointer.hpp
++++ b/src/core/seat/pointer.hpp
+@@ -127,6 +127,10 @@ class pointer_t
+     wf::scene::node_ptr grabbed_node    = nullptr;
+     input_grab_kind_t current_grab_kind = input_grab_kind_t::NONE;
+ 
++    // a pointer drag with no grabbed node has outlived the window it began on
++    bool pointer_drag_active() const;
++    void keep_drag_without_origin();
++
+     /** Set the currently grabbed node
+      * @param node The node to be grabbed, or nullptr to reset grab */
+     void grab_surface(wf::scene::node_ptr node);

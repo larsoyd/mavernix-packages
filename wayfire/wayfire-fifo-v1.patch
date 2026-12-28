@@ -1,0 +1,254 @@
+From 78a776f1a44b2e12ae05fce2eb3a8e8bb32a789b Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Wed, 4 Nov 2026 10:12:39 +0100
+Subject: [PATCH] Advertise wp_fifo_manager_v1 and clear its barriers on the
+ surface's primary output
+
+---
+ config.h.in                                   |  1 +
+ meson.build                                   |  4 +
+ meson_options.txt                             |  1 +
+ src/api/wayfire/unstable/wlr-surface-node.hpp |  1 +
+ src/core/core.cpp                             |  2 +
+ src/meson.build                               |  1 +
+ src/view/fifo-output.cpp                      | 95 +++++++++++++++++++
+ src/view/fifo-output.hpp                      | 12 +++
+ src/view/wlr-surface-node.cpp                 | 11 +++
+ 9 files changed, 128 insertions(+)
+ create mode 100644 src/view/fifo-output.cpp
+ create mode 100644 src/view/fifo-output.hpp
+
+diff --git a/config.h.in b/config.h.in
+index 66d2cdc0..2301bb51 100644
+--- a/config.h.in
++++ b/config.h.in
+@@ -12,6 +12,7 @@
+ #mesondefine USE_GLES32
+ #mesondefine WF_HAS_XWAYLAND
+ #mesondefine WF_HAS_VULKANFX
++#mesondefine WF_HAS_FIFO_V1
+ 
+ 
+ #endif /* end of include guard: CONFIG_H */
+diff --git a/meson.build b/meson.build
+index 406b637e..5f3ad813 100644
+--- a/meson.build
++++ b/meson.build
+@@ -207,6 +207,10 @@ else
+   conf_data.set('USE_GLES32', false)
+ endif
+ 
++has_fifo_v1 = cpp.has_header_symbol('wlr/types/wlr_fifo_v1.h', 'wlr_fifo_manager_v1_create',
++  dependencies: [wlroots, wayland_server], args: '-DWLR_USE_UNSTABLE', required: get_option('fifo_v1'))
++conf_data.set('WF_HAS_FIFO_V1', has_fifo_v1)
++
+ if png.found() and jpeg.found()
+   conf_data.set('BUILD_WITH_IMAGEIO', true)
+ else
+diff --git a/meson_options.txt b/meson_options.txt
+index 6fb3ce81..213acf01 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -9,3 +9,4 @@ option('tests', type: 'feature', value: 'auto', description: 'Enable unit tests'
+ option('custom_pch', type: 'boolean', value: false, description: 'Use custom PCH for plugins. May not work with all compilers and setups.')
+ option('build_locales', type: 'feature', value: 'auto', description: 'Build supported locale translations')
+ option('vulkan_effects', type: 'boolean', value: false, description: 'Build with custom Vulkan effects')
++option('fifo_v1', type: 'feature', value: 'auto', description: 'Advertise wp_fifo_manager_v1, needs a wlroots that implements it')
+diff --git a/src/api/wayfire/unstable/wlr-surface-node.hpp b/src/api/wayfire/unstable/wlr-surface-node.hpp
+index 0240f80b..db8794e4 100644
+--- a/src/api/wayfire/unstable/wlr-surface-node.hpp
++++ b/src/api/wayfire/unstable/wlr-surface-node.hpp
+@@ -92,6 +92,7 @@ class wlr_surface_node_t : public node_t, public zero_copy_texturable_node_t
+     void handle_leave(wf::output_t *output);
+     void update_pending_outputs();
+     void update_preferred_image_description();
++    void update_fifo_output();
+     wf::wl_idle_call idle_update_outputs;
+ 
+     wf::wl_listener_wrapper on_surface_destroyed;
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index db70f676..6c618016 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -45,6 +45,7 @@
+ #include <wayfire/window-manager.hpp>
+ 
+ #include "core-impl.hpp"
++#include "../view/fifo-output.hpp"
+ 
+ struct wf_pointer_constraint
+ {
+@@ -253,6 +254,7 @@ void wf::compositor_core_impl_t::init()
+         protocols.foreign_registry);
+ 
+     wlr_fractional_scale_manager_v1_create(display, 1);
++    wf::fifo_init(display);
+     wlr_single_pixel_buffer_manager_v1_create(display);
+     protocols.color_representation_v1 =
+         wlr_color_representation_manager_v1_create_with_renderer(display, 1, renderer);
+diff --git a/src/meson.build b/src/meson.build
+index 2bff1b8b..c8e943ee 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -57,6 +57,7 @@ wayfire_sources = ['geometry.cpp',
+                    'view/view-3d.cpp',
+                    'view/compositor-view.cpp',
+                    'view/wlr-surface-node.cpp',
++                   'view/fifo-output.cpp',
+                    'view/translation-node.cpp',
+ 
+                    'output/output.cpp',
+diff --git a/src/view/fifo-output.cpp b/src/view/fifo-output.cpp
+new file mode 100644
+index 00000000..af2028fa
+--- /dev/null
++++ b/src/view/fifo-output.cpp
+@@ -0,0 +1,95 @@
++#include "fifo-output.hpp"
++#include <config.h>
++
++#ifdef WF_HAS_FIFO_V1
++#include "wayfire/core.hpp"
++#include "wayfire/debug.hpp"
++#include "wayfire/output-layout.hpp"
++#include "wayfire/util.hpp"
++#include "wayfire/nonstd/wlroots-full.hpp"
++
++extern "C"
++{
++#include <wlr/types/wlr_fifo_v1.h>
++}
++
++namespace
++{
++// remembers the output for surfaces that get their fifo object only after they are shown
++struct wanted_output_t
++{
++    wlr_addon addon;
++    wlr_output *output = nullptr;
++};
++
++void wanted_destroy(wlr_addon *addon)
++{
++    wlr_addon_finish(addon);
++    delete wl_container_of(addon, (wanted_output_t*)nullptr, addon);
++}
++
++const wlr_addon_interface wanted_impl = {
++    .name    = "wf-fifo-output",
++    .destroy = wanted_destroy,
++};
++
++wanted_output_t *find_wanted(wlr_surface *surface)
++{
++    auto addon = wlr_addon_find(&surface->addons, nullptr, &wanted_impl);
++    return addon ? wl_container_of(addon, (wanted_output_t*)nullptr, addon) : nullptr;
++}
++
++wf::wl_listener_wrapper on_new_fifo;
++wf::wl_listener_wrapper on_manager_destroy;
++}
++
++void wf::fifo_init(wl_display *display)
++{
++    auto manager = wlr_fifo_manager_v1_create(display, 1);
++    if (!manager)
++    {
++        LOGE("Failed to create wp_fifo_manager_v1 global");
++        return;
++    }
++
++    on_new_fifo.set_callback([] (void *data)
++    {
++        auto fifo   = ((wlr_fifo_manager_v1_new_fifo_event*)data)->fifo;
++        auto wanted = find_wanted(fifo->surface);
++        if (wanted && wanted->output && wf::get_core().output_layout->find_output(wanted->output))
++        {
++            wlr_fifo_v1_set_output(fifo, wanted->output);
++        }
++    });
++    on_manager_destroy.set_callback([] (void*)
++    {
++        on_new_fifo.disconnect();
++        on_manager_destroy.disconnect();
++    });
++    on_new_fifo.connect(&manager->events.new_fifo);
++    on_manager_destroy.connect(&manager->events.destroy);
++}
++
++void wf::fifo_set_output(wlr_surface *surface, wlr_output *output)
++{
++    auto wanted = find_wanted(surface);
++    if (!wanted)
++    {
++        wanted = new wanted_output_t;
++        wlr_addon_init(&wanted->addon, &surface->addons, nullptr, &wanted_impl);
++    }
++
++    wanted->output = output;
++    auto fifo = wlr_fifo_v1_try_from_wlr_surface(surface);
++    if (fifo)
++    {
++        wlr_fifo_v1_set_output(fifo, output);
++    }
++}
++
++#else
++void wf::fifo_init(wl_display*)
++{}
++void wf::fifo_set_output(wlr_surface*, wlr_output*)
++{}
++#endif
+diff --git a/src/view/fifo-output.hpp b/src/view/fifo-output.hpp
+new file mode 100644
+index 00000000..f61e0fc2
+--- /dev/null
++++ b/src/view/fifo-output.hpp
+@@ -0,0 +1,12 @@
++#pragma once
++
++struct wl_display;
++struct wlr_output;
++struct wlr_surface;
++
++namespace wf
++{
++void fifo_init(wl_display *display);
++// output whose refresh clears the surface's fifo barrier, nullptr while it is not shown
++void fifo_set_output(wlr_surface *surface, wlr_output *output);
++}
+diff --git a/src/view/wlr-surface-node.cpp b/src/view/wlr-surface-node.cpp
+index 3bf4e318..00b9e65d 100644
+--- a/src/view/wlr-surface-node.cpp
++++ b/src/view/wlr-surface-node.cpp
+@@ -6,6 +6,7 @@
+ #include "wlr-surface-pointer-interaction.hpp"
+ #include "wlr-surface-touch-interaction.cpp"
+ #include "wayfire/output-layout.hpp"
++#include "fifo-output.hpp"
+ #include <glm/gtc/matrix_transform.hpp>
+ #include <memory>
+ #include <sstream>
+@@ -652,9 +653,19 @@ void wf::scene::wlr_surface_node_t::update_pending_outputs()
+         update_preferred_image_description();
+     }
+ 
++    update_fifo_output();
+     pending_visibility_delta.clear();
+ }
+ 
++void wf::scene::wlr_surface_node_t::update_fifo_output()
++{
++    if (surface)
++    {
++        auto primary = guess_primary_output();
++        wf::fifo_set_output(surface, primary ? primary->handle : nullptr);
++    }
++}
++
+ wf::output_t*wf::scene::wlr_surface_node_t::guess_primary_output()
+ {
+     if (visibility.empty())
+-- 
+2.56.0
+

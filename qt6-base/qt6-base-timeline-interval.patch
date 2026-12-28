@@ -1,0 +1,12 @@
+--- a/src/corelib/tools/qtimeline.cpp
++++ b/src/corelib/tools/qtimeline.cpp
+@@ -30,7 +30,8 @@
+                                        &QTimeLinePrivate::setDuration, 1000)
+     int startFrame = 0;
+     int endFrame = 0;
+-    Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(QTimeLinePrivate, int, updateInterval, 1000 / 25)
++    // the same 4 ms step as the animation timer so timelines keep up with fast screens
++    Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(QTimeLinePrivate, int, updateInterval, 4)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(QTimeLinePrivate, int, loopCount, 1)
+     int currentLoopCount = 0;
+ 

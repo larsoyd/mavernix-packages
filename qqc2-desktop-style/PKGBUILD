@@ -1,0 +1,63 @@
+# Maintainer: Antonio Rojas <arojas@archlinux.org>
+
+pkgname=qqc2-desktop-style
+pkgver=6.33.0
+pkgrel=1
+pkgdesc='A style for Qt Quick Controls 2 to make it follow your desktop theme'
+arch=(x86_64)
+url='https://develop.kde.org/products/frameworks/'
+license=(LGPL-2.0-only
+         LGPL-3.0-only)
+depends=(libstdc++
+         glibc
+         kcolorscheme
+         kconfig
+         kiconthemes
+         kirigami
+         qt6-base
+         qt6-declarative
+         sonnet)
+makedepends=(extra-cmake-modules
+             qt6-tools)
+groups=(kf6)
+source=(https://download.kde.org/stable/frameworks/${pkgver%.*}/$pkgname-$pkgver.tar.xz{,.sig})
+sha256sums=('5624e9c7c5f6d42bc9fe156566b54c03bc055c9e75b486dd03e499d28566b914'
+            'SKIP')
+validpgpkeys=(53E6B47B45CEA3E0D5B7457758D0EE648A48B3BB  # David Faure <faure@kde.org>
+              90A968ACA84537CC27B99EAF2C8DF587A6D4AAC1) # Nicolas Fella <nicolas.fella@kde.org>
+
+build() {
+  cmake -B build -S $pkgname-$pkgver \
+    -DBUILD_TESTING=OFF
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+}
+
+# menus, menu bars and tooltips of qt quick programs drawn by the widget style, stock paints them like breeze
+pkgrel+=.90
+source+=(style-drawn-menus.patch quick-menu-test.cpp)
+if declare -f prepare >/dev/null; then eval "_orig_$(declare -f prepare)"; else _orig_prepare() { :; }; fi
+prepare() {
+  _orig_prepare
+  patch -d "$srcdir/$pkgname-$pkgver" -Np1 -i "$srcdir/style-drawn-menus.patch"
+}
+# opens each part from the built style and notes what the widget style was asked to draw
+check() {
+  ulimit -c 0
+  local dir rc
+  dir=$(mktemp -d -p /tmp) || return 1
+  mkdir -m 700 "$dir/run"
+  g++ -std=c++20 -fPIC -o "$dir/quick-menu-test" "$srcdir/quick-menu-test.cpp" \
+    $(pkg-config --cflags --libs Qt6Widgets Qt6Quick Qt6QuickControls2) || { rm -rf "$dir"; return 1; }
+  env -i HOME="$dir" TMPDIR=/tmp XDG_CONFIG_HOME="$dir" XDG_CACHE_HOME="$dir" XDG_RUNTIME_DIR="$dir/run" PATH=/usr/bin \
+    LC_ALL=C.UTF-8 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 \
+    QML_IMPORT_PATH="$srcdir/build/bin" timeout 60 "$dir/quick-menu-test" </dev/null
+  rc=$?
+  rm -rf "$dir"
+  return $rc
+}
+sha256sums+=('4b904500647a7b10b244ce3ac27dbdcf868b80fb877d16fef526f6199419c6d4'
+             '81f4f89cae10edebff04dcdf96ccae1d977cc20ccd1296d83c6703e939f3a68a')

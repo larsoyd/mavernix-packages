@@ -1,0 +1,17 @@
+diff --git a/Kvantum/style/Kvantum.cpp b/Kvantum/style/Kvantum.cpp
+index df18e0d..fa349d8 100644
+--- a/Kvantum/style/Kvantum.cpp
++++ b/Kvantum/style/Kvantum.cpp
+@@ -9888,6 +9888,12 @@ void Style::drawControl(QStyle::ControlElement element,
+             txt = makeTextElided(QFontMetrics(painter->font()), txt, availableWidth);
+           }
+         }
++        else if (!opt->icon.isNull())
++        { // an icon-only button narrower than the frame's ends would lose its icon
++          const int room = qMax(r.width() - opt->iconSize.width(), 0);
++          fspec.left = qMin(fspec.left, room / 2);
++          fspec.right = qMin(fspec.right, room - room / 2);
++        }
+ 
+         int talign = Qt::AlignHCenter | Qt::AlignVCenter;
+         if (!styleHint(SH_UnderlineShortcut, opt, widget))

@@ -1,0 +1,46 @@
+From 2f3b1a22bd035be205a9e32c2dd0dc7e264453e7 Mon Sep 17 00:00:00 2001
+From: Mike Manzano <me@mikemanzano.com>
+Date: Sat, 24 Oct 2026 00:20:18 -0700
+Subject: [PATCH] render: fix color transform leak in aux render targets
+ (#3156)
+
+wlr_color_transform_init_linear_to_inverse_eotf() returns a transform
+holding a reference for the caller, and set_color_transform() takes its
+own reference. The render_target_t constructor for auxilliary buffers
+passed the new transform straight to set_color_transform() and never
+dropped the first reference, so every aux render target leaked one
+wlr_color_transform.
+
+Aux render targets are created whenever a transformer renders its
+children offscreen, for example each time a view with an animation or
+alpha transformer is redrawn, so the leak grows steadily over a
+session.
+
+Drop the initial reference once the render target holds its own.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/render.cpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/render.cpp b/src/render.cpp
+index 78697fd8..50b8316b 100644
+--- a/src/render.cpp
++++ b/src/render.cpp
+@@ -590,9 +590,10 @@ wf::render_target_t::render_target_t(const auxilliary_buffer_t& buffer) : render
+         buffer.get_buffer(), buffer.get_size())
+ {
+     // By default, we keep aux buffers in SRGB color space, as SRGB is efficiently implemented in Vulkan.
+-    set_color_transform(
+-        wlr_color_transform_init_linear_to_inverse_eotf(WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR),
+-        WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR);
++    // set_color_transform() takes its own reference; drop the one init gave us.
++    auto linear = wlr_color_transform_init_linear_to_inverse_eotf(WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR);
++    set_color_transform(linear, WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR);
++    wlr_color_transform_unref(linear);
+ }
+ 
+ void wf::render_target_t::copy_from(const render_target_t& other)
+-- 
+2.56.1
+

@@ -1,0 +1,1132 @@
+diff -ruN a/Kvantum/style/CMakeLists.txt b/Kvantum/style/CMakeLists.txt
+--- a/Kvantum/style/CMakeLists.txt
++++ b/Kvantum/style/CMakeLists.txt
+@@ -102,6 +102,7 @@
+       qt5/eventFiltering5.cpp
+       qt5/polishing5.cpp
+       qt5/rendering5.cpp
++      smoothtext.cpp
+       qt5/standardIcons5.cpp
+       qt5/viewItems5.cpp
+       qt5/KvantumPlugin5.cpp
+diff -ruN a/Kvantum/style/qt5/eventFiltering5.cpp b/Kvantum/style/qt5/eventFiltering5.cpp
+--- a/Kvantum/style/qt5/eventFiltering5.cpp
++++ b/Kvantum/style/qt5/eventFiltering5.cpp
+@@ -137,6 +137,16 @@
+ bool Style::eventFilter(QObject *o, QEvent *e)
+ {
+   QWidget *w = qobject_cast<QWidget*>(o);
++  if (QFocusFrame *ff = qobject_cast<QFocusFrame*>(o))
++  {
++    if (e->type() == QEvent::WindowActivate || e->type() == QEvent::WindowDeactivate
++        || e->type() == QEvent::ActivationChange)
++      ff->update();
++    else if ((e->type() == QEvent::Resize || e->type() == QEvent::Move || e->type() == QEvent::Show)
++             && ff->widget()
++             && (ff->widget()->inherits("QCheckBox") || ff->widget()->inherits("QRadioButton")))
++      ff->clearMask();
++  }
+ 
+   switch (e->type()) {
+   case QEvent::Paint:
+@@ -461,6 +471,17 @@
+     break;
+ 
+   case QEvent::FocusIn:
++    if (w && tspec_.text_focus_ring > 0
++        && (qobject_cast<QAbstractButton*>(o) || qobject_cast<QComboBox*>(o)))
++    {
++      const QFocusEvent *fe = static_cast<QFocusEvent*>(e);
++      const Qt::FocusReason reason = fe ? fe->reason() : Qt::OtherFocusReason;
++      const bool keyFocus = (reason == Qt::TabFocusReason
++                             || reason == Qt::BacktabFocusReason
++                             || reason == Qt::ShortcutFocusReason);
++      w->setProperty("_kv_key_focus", keyFocus);
++      followTextFocus(w);
++    }
+     if (w && w->isEnabled() && tspec_.animate_states)
+     {
+       if (qobject_cast<QComboBox*>(o)
+@@ -540,6 +561,8 @@
+     break;
+ 
+   case QEvent::FocusOut:
++    if (w && w->property("_kv_key_focus").toBool())
++      w->setProperty("_kv_key_focus", false);
+     if (w && w->isEnabled() && tspec_.animate_states)
+     {
+       QWidget *popup = QApplication::activePopupWidget();
+diff -ruN a/Kvantum/style/qt5/Kvantum5.cpp b/Kvantum/style/qt5/Kvantum5.cpp
+--- a/Kvantum/style/qt5/Kvantum5.cpp
++++ b/Kvantum/style/qt5/Kvantum5.cpp
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "Kvantum5.h"
++#include "../smoothtext.h"
+ 
+ #include <QDir>
+ #include <QPainter>
+@@ -57,6 +58,11 @@
+ #include <QWindow>
+ #include <QScreen> // for isCursorOutsideWidget()
+ #include <QProxyStyle> // only inside setSurfaceFormat()
++#include <QFocusFrame>
++#include <QElapsedTimer>
++
++/* room between a spin box field and its stepper */
++#define SPIN_STEPPER_GAP 4
+ 
+ #define M_PI 3.14159265358979323846
+ #define DISABLED_OPACITY 0.7
+@@ -147,6 +153,41 @@
+   return colName;
+ }
+ 
++/* milliseconds on one clock for every moving part */
++static qint64 movingClock()
++{
++  static QElapsedTimer clock;
++  if (!clock.isValid())
++    clock.start();
++  return clock.elapsed();
++}
++
++/* asks for one more frame of a moving part, never two at once */
++static void repaintSoon(const QWidget *widget)
++{
++  if (widget == nullptr || !widget->isVisible() || widget->property("_kv_moving").toBool())
++    return;
++  QWidget *target = const_cast<QWidget*>(widget);
++  target->setProperty("_kv_moving", true);
++  QPointer<QWidget> guard(target);
++  QTimer::singleShot(33, target, [guard] {
++    if (guard)
++    {
++      guard->setProperty("_kv_moving", QVariant());
++      guard->update();
++    }
++  });
++}
++
++/* how far a pattern moving at speed pixels a second has gone along its width */
++static int movingShift(const QWidget *widget, int width, int speed)
++{
++  if (widget == nullptr || width <= 0 || speed <= 0)
++    return 0;
++  repaintSoon(widget);
++  return static_cast<int>(movingClock() * speed / 1000 % width);
++}
++
+ /* linear cross-fade of two semi-transparent layers without alpha double-exposure */
+ template <typename PrevFn, typename NextFn>
+ static void crossFadeLayer(QPainter *painter, const QRect &rect, int opacityPercent,
+@@ -183,6 +224,9 @@
+ 
+ Style::Style(bool useDark) : QCommonStyle()
+ {
++  connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget *now) {
++    followTextFocus(now);
++  });
+   opacityTimer_ = opacityTimerOut_ = nullptr;
+   animationOpacity_ = animationOpacityOut_ = 100;
+   animationStartState_ = animationStartStateOut_ = "normal";
+@@ -1630,6 +1674,23 @@
+           && itsWindowManager_->dragInProgress());
+ }
+ 
++/* a spin box whose buttons are a stepper of their own */
++bool Style::hasSpinStepper(const QStyleOption *option, const QWidget *widget) const
++{
++  if (tspec_.spin_stepper_width <= 0)
++    return false;
++  if (const QAbstractSpinBox *sb = qobject_cast<const QAbstractSpinBox*>(widget))
++    return sb->buttonSymbols() != QAbstractSpinBox::NoButtons;
++  const QStyleOptionSpinBox *opt = qstyleoption_cast<const QStyleOptionSpinBox*>(option);
++  return opt && opt->buttonSymbols != QAbstractSpinBox::NoButtons;
++}
++
++/* qt clears State_Active of a view without focus unless the view keeps the window's look */
++static bool pickLooksFocused(const QStyleOption *option, const QWidget *widget)
++{
++  return (option->state & QStyle::State_Active) || (widget && widget->hasFocus());
++}
++
+ QString Style::getState(const QStyleOption *option, const QWidget *widget) const
+ { // here only widget may be NULL
+   QString status =
+@@ -2403,6 +2464,12 @@
+             {
+               fspec.isAttached = true;
+               fspec.HPos = kind;
++              if ((kind == tbLeft || kind == tbMiddle)
++                  && themeRndr_ && themeRndr_->isValid()
++                  && themeRndr_->elementExists(fspec.element + "-separator"))
++              {
++                drawSep = true;
++              }
+             }
+           }
+         }
+@@ -2745,6 +2812,7 @@
+             renderInterior(painter,opt->rect,fspec,ispec,ispec.element+"-focus");
+         }
+         else
++        if (tspec_.text_focus_ring <= 0)
+         {
+           QRect focusRect;
+           if (fspec.expansion > 0)
+@@ -3006,7 +3074,10 @@
+     case PE_FrameFocusRect : {
+       if (qstyleoption_cast<const QStyleOptionFocusRect*>(option)
+           /* this would be not only useless but also ugly */
+-          && !(widget && widget->inherits("QComboBoxListView")))
++          && !(widget && widget->inherits("QComboBoxListView"))
++          && !(tspec_.text_focus_ring > 0
++               && (qobject_cast<const QAbstractButton*>(widget)
++                   || qobject_cast<const QComboBox*>(widget))))
+       { // no interior
+         frame_spec fspec = getFrameSpec(QStringLiteral("Focus"));
+         fspec.expansion = 0;
+@@ -3758,7 +3829,7 @@
+           }
+         }
+       }
+-      if (insideSpinBox)
++      if (insideSpinBox && tspec_.spin_stepper_width <= 0) // a stepper stands apart from a whole field
+       {
+         if (!sb || sb->buttonSymbols() != QAbstractSpinBox::NoButtons)
+         {
+@@ -4393,7 +4464,11 @@
+         }
+         else cGroup = "ComboBox";
+ 
+-        if (tspec_.combo_as_lineedit && combo->editable)
++        if (tspec_.combo_as_lineedit && tspec_.combo_lineedit_button && combo->editable)
++        { // the button keeps its own look beside the field, level with it
++          vOffset = 0;
++        }
++        else if (tspec_.combo_as_lineedit && combo->editable)
+         {
+           // -> drawComplexControl() -> CC_ComboBox
+           QLineEdit *lineEditWidget = nullptr;
+@@ -4691,6 +4766,7 @@
+       }
+       else if ((combo && combo->editable
+                 && (!tspec_.combo_as_lineedit // otherwise drawn at CC_ComboBox
++                    || tspec_.combo_lineedit_button
+                     || (isLibreoffice_ && widget == nullptr)))
+                /*&& (!(option->state & State_AutoRaise)
+                    || (!status.startsWith("normal") && (option->state & State_Enabled)))*/)
+@@ -5159,13 +5235,7 @@
+                          (option->state & State_MouseOver) ? "focused" : "normal" : "disabled";*/
+       /* but we want to know if the widget itself has focus */
+       QString ivStatus = (option->state & State_Enabled) ?
+-                         // as in Okular's navigation panel
+-                         ((option->state & State_Selected)
+-                          && (option->state & State_HasFocus)
+-                          && (option->state & State_Active)) ? "pressed" :
+-                         // as in most widgets
+-                         (widget && widget->hasFocus() && (option->state & State_Selected)) ? "pressed" :
+-                         (option->state & State_Selected) ? "toggled" :
++                         (option->state & State_Selected) ? (pickLooksFocused(option, widget) ? "pressed" : "toggled") :
+                          (option->state & State_MouseOver) ? "focused"
+                          : "normal" : "disabled";
+       if (ivStatus == "disabled" && (option->state & State_Selected))
+@@ -5645,11 +5715,137 @@
+   }
+ }
+ 
++/* a ring outside the focused field or keyboard-focused button, drawn by a focus frame over its parent */
++void Style::followTextFocus(QWidget *now)
++{
++  auto clearRing = [&]() {
++    if (textFocusRing_)
++    {
++      textFocusRing_->setWidget(nullptr);
++      textFocusRing_->hide();
++      textFocusRing_->deleteLater();
++      textFocusRing_.clear();
++    }
++  };
++  if (tspec_.text_focus_ring <= 0 || now == nullptr)
++  {
++    clearRing();
++    return;
++  }
++  QWidget *field = now;
++  if (QWidget *parent = field->parentWidget())
++  {
++    if (qobject_cast<QAbstractSpinBox*>(parent) || qobject_cast<QComboBox*>(parent))
++      field = parent;
++  }
++  const bool isText = qobject_cast<QLineEdit*>(field)
++                      || qobject_cast<QAbstractSpinBox*>(field)
++                      || (qobject_cast<QComboBox*>(field) && static_cast<QComboBox*>(field)->isEditable());
++  const bool isKeyControl = (qobject_cast<QAbstractButton*>(field) || qobject_cast<QComboBox*>(field))
++                            && field->property("_kv_key_focus").toBool();
++  if (!isText && !isKeyControl)
++  {
++    clearRing();
++    return;
++  }
++  if (field->isWindow() || hasParent(field, "QAbstractItemView"))
++  {
++    clearRing();
++    return;
++  }
++  if (textFocusRing_ && textFocusRing_->widget() == field)
++    return;
++  clearRing();
++  textFocusRing_ = new QFocusFrame(field);
++  textFocusRing_->installEventFilter(this);
++  textFocusRing_->setWidget(field);
++  if (field->inherits("QCheckBox") || field->inherits("QRadioButton"))
++    textFocusRing_->clearMask();
++}
++
+ void Style::drawControl(QStyle::ControlElement element,
+                         const QStyleOption *option,
+                         QPainter *painter,
+                         const QWidget *widget) const
+ {
++  if (tspec_.textless_progressbar)
++  {
++    const QStyleOptionProgressBar *bar = qstyleoption_cast<const QStyleOptionProgressBar*>(option);
++    if (bar && bar->textVisible)
++    {
++      QStyleOptionProgressBar textless(*bar);
++      textless.textVisible = false;
++      drawControl(element, &textless, painter, widget);
++      return;
++    }
++  }
++  if (element == CE_FocusFrame && qobject_cast<const QFocusFrame*>(widget))
++  {
++    if (tspec_.text_focus_ring > 0 && !isWidgetInactive(widget))
++    {
++      const QFocusFrame *ff = static_cast<const QFocusFrame*>(widget);
++      const QWidget *target = ff->widget();
++      const bool isCheckBox = target && target->inherits("QCheckBox");
++      const bool isRadio = target && target->inherits("QRadioButton");
++      const bool rounded = target && (qobject_cast<const QAbstractButton*>(target)
++                                      || (qobject_cast<const QComboBox*>(target)
++                                          && !static_cast<const QComboBox*>(target)->isEditable()));
++      frame_spec fspec;
++      default_frame_spec(fspec);
++      fspec.hasFrame = true;
++      fspec.left = fspec.right = fspec.top = fspec.bottom = tspec_.text_focus_ring;
++      if (rounded)
++      {
++        const int bands = tspec_.text_focus_ring;
++        QImage sample(bands * 2 + 2, bands * 2 + 2, QImage::Format_ARGB32_Premultiplied);
++        sample.fill(Qt::transparent);
++        {
++          QPainter sp(&sample);
++          renderFrame(&sp, sample.rect(), fspec, KSL("textfocusring-normal"));
++        }
++        QRect ringBounds = option->rect;
++        QRect clipOut;
++        if (isCheckBox || isRadio)
++        {
++          QStyleOptionButton bopt;
++          bopt.initFrom(target);
++          bopt.rect = target->rect();
++          QRect ind = subElementRect(isRadio ? SE_RadioButtonIndicator : SE_CheckBoxIndicator, &bopt, target);
++          if (!ind.isEmpty())
++          {
++            clipOut = ind.translated(bands, bands);
++            ringBounds = clipOut.adjusted(-bands, -bands, bands, bands);
++          }
++        }
++        painter->save();
++        if (!clipOut.isEmpty())
++          painter->setClipRegion(QRegion(option->rect).subtracted(QRegion(clipOut)));
++        painter->setRenderHint(QPainter::Antialiasing, true);
++        painter->setBrush(Qt::NoBrush);
++        for (int i = 0; i < bands; ++i)
++        {
++          const QColor col = sample.pixelColor(sample.width() / 2, i);
++          if (col.alpha() == 0)
++            continue;
++          const qreal inset = i + 0.5;
++          const QRectF bandRect = QRectF(ringBounds).adjusted(inset, inset, -inset, -inset);
++          painter->setPen(QPen(col, 1.0));
++          if (isRadio)
++            painter->drawEllipse(bandRect);
++          else
++          {
++            const qreal baseR = isCheckBox ? 2.5 : 3.5;
++            const qreal radius = baseR + (bands - 1 - i);
++            painter->drawRoundedRect(bandRect, radius, radius);
++          }
++        }
++        painter->restore();
++      }
++      else
++        renderFrame(painter, option->rect, fspec, KSL("textfocusring-normal"));
++    }
++    return;
++  }
+   int x,y,h,w;
+   option->rect.getRect(&x,&y,&w,&h);
+ 
+@@ -5996,11 +6192,7 @@
+         {
+           // as in PE_PanelItemViewItem
+           int state = (option->state & State_Enabled) ?
+-                      ((option->state & State_Selected)
+-                       && (option->state & State_HasFocus)
+-                       && (option->state & State_Active)) ? 3 :
+-                      (widget && widget->hasFocus() && (option->state & State_Selected)) ? 3 :
+-                      (option->state & State_Selected) ? 4 :
++                      (option->state & State_Selected) ? (pickLooksFocused(option, widget) ? 3 : 4) :
+                       (option->state & State_MouseOver) ? 2 : 1 : 0;
+           if (state == 0 && (option->state & State_Selected))
+             state = 3; // see the workaround for Qt Creator in PE_PanelItemViewItem
+@@ -6525,7 +6717,7 @@
+             if (ispec.hasFocusInterior)
+               renderInterior(painter,fRect,fspec,ispec,ispec.element+"-focus");
+           }
+-          else
++          else if (tspec_.text_focus_ring <= 0)
+           {
+             QRect focusRect = subElementRect(isRadio ? SE_RadioButtonFocusRect
+                                                      : SE_CheckBoxFocusRect, opt, widget);
+@@ -8165,14 +8357,37 @@
+           {
+             fspec.top = fspec.bottom = r.height()/2;
+           }
++          const int shift = isVertical ? 0 : movingShift(widget, ispec.px, tspec_.progressbar_fill_speed);
++          if (shift > 0)
++          { // the pattern slides along inside the fill
++            painter->save();
++            painter->setClipRect(r, Qt::IntersectClip);
++            if (inverted)
++              r.adjust(0, 0, ispec.px - shift, 0);
++            else
++              r.adjust(shift - ispec.px, 0, 0, 0);
++          }
+           renderFrame(painter,r,fspec,fspec.element+"-"+status,0,0,0,0,0,true);
+           renderInterior(painter,r,fspec,ispec,ispec.element+"-"+status,true);
++          if (shift > 0)
++            painter->restore();
+           if (thin)
+             painter->restore();
+         }
+         else if (QObject *styleObject = option->styleObject)
+         { // busy progressbar
+           if (!r.isValid()) return;
++          const QString busy = KSL("progress-busy-")
++                               + (status.endsWith(KL1("-inactive")) ? KSL("normal-inactive") : KSL("normal"));
++          if (!isVertical && ispec.px > 0 && elementExists(busy))
++          { // a pattern over the whole bar that moves along, as on os x
++            const int shift = movingShift(widget, ispec.px, tspec_.progressbar_busy_speed);
++            painter->save();
++            painter->setClipRect(r, Qt::IntersectClip);
++            renderInterior(painter, r.adjusted(shift - ispec.px, 0, 0, 0), fspec, ispec, busy, true);
++            painter->restore();
++            break;
++          }
+           ProgressbarAnimation *anim = qobject_cast<ProgressbarAnimation *>(animations_.value(styleObject));
+           if (!anim)
+           {
+@@ -9631,7 +9846,9 @@
+         {
+           /* in case there isn't enough space */
+           QFont fnt(painter->font());
+-          if ((opt->features & QStyleOptionButton::AutoDefaultButton) || lspec.boldFont)
++          if ((!hspec_.normal_default_pushbutton
++               && (opt->features & QStyleOptionButton::AutoDefaultButton))
++              || lspec.boldFont)
+             fnt.setWeight(lspec.boldness);
+           txtSize = textSize(fnt,txt);
+           QSize availableSize = r.size()
+@@ -9660,6 +9877,12 @@
+             txt = makeTextElided(QFontMetrics(painter->font()), txt, availableWidth);
+           }
+         }
++        else if (!opt->icon.isNull())
++        { // an icon-only button narrower than the frame's ends would lose its icon
++          const int room = qMax(r.width() - opt->iconSize.width(), 0);
++          fspec.left = qMin(fspec.left, room / 2);
++          fspec.right = qMin(fspec.right, room - room / 2);
++        }
+ 
+         int talign = Qt::AlignHCenter | Qt::AlignVCenter;
+         if (!styleHint(SH_UnderlineShortcut, opt, widget))
+@@ -9898,7 +10121,9 @@
+             h = pb->height();
+           }
+           QFont fnt(painter->font());
+-          if ((opt->features & QStyleOptionButton::AutoDefaultButton) || lspec.boldFont)
++          if ((!hspec_.normal_default_pushbutton
++               && (opt->features & QStyleOptionButton::AutoDefaultButton))
++              || lspec.boldFont)
+             fnt.setWeight(lspec.boldness);
+           QSize txtSize = textSize(fnt,opt->text);
+           bool enoughSpace(true);
+@@ -10154,8 +10379,22 @@
+           QString di = "button-default-indicator";
+           if (!((opt->features & QStyleOptionButton::Flat) && status.startsWith(QLatin1String("normal"))))
+           {
+-            renderFrame(painter,option->rect,fspec,fspec.element+"-default");
+-            renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-default");
++            const QString look = elementExists(ispec.element+"-default-"+status)
++                                   ? "-default-"+status : KSL("-default");
++            renderFrame(painter,option->rect,fspec,fspec.element+look);
++            renderInterior(painter,option->rect,fspec,ispec,ispec.element+look);
++            const int pulse = tspec_.default_button_pulse;
++            if (pulse > 0 && widget && (status == KL1("normal") || status == KL1("focused"))
++                && elementExists(ispec.element+"-default-pulsed"))
++            { // fades to the pulsed look and back
++              const qreal phase = static_cast<qreal>(movingClock() % pulse) / pulse;
++              painter->save();
++              painter->setOpacity(0.5 - 0.5*qCos(2*M_PI*phase));
++              renderFrame(painter,option->rect,fspec,fspec.element+"-default-pulsed");
++              renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-default-pulsed");
++              painter->restore();
++              repaintSoon(widget);
++            }
+           }
+           else if (elementExists(QStringLiteral("flat-button-default-indicator")))
+             di = "flat-button-default-indicator";
+@@ -10176,6 +10415,7 @@
+               renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-focus");
+           }
+           else
++          if (tspec_.text_focus_ring <= 0)
+           {
+             QRect focusRect;
+             if (fspec.expansion > 0)
+@@ -10357,6 +10597,8 @@
+                 {
+                   lspec.normalColor = lspec1.normalColor;
+                   lspec.normalInactiveColor = lspec1.normalInactiveColor;
++                  lspec.normalBottomColor = lspec1.normalBottomColor;
++                  lspec.normalInactiveBottomColor = lspec1.normalInactiveBottomColor;
+                 }
+               }
+             }
+@@ -10375,6 +10617,8 @@
+                 {
+                   lspec.normalColor = lspec1.normalColor;
+                   lspec.normalInactiveColor = lspec1.normalInactiveColor;
++                  lspec.normalBottomColor = lspec1.normalBottomColor;
++                  lspec.normalInactiveBottomColor = lspec1.normalInactiveBottomColor;
+                 }
+               }
+             }
+@@ -10407,6 +10651,7 @@
+                 if (isNormal)
+                 {
+                   lspec.normalColor = lspec.normalInactiveColor = getName(col);
++                  lspec.normalBottomColor = lspec.normalInactiveBottomColor = QString();
+                 }
+ 
+                 if (/*inPlasma ||*/ noPanel)
+@@ -10530,6 +10775,7 @@
+           {
+             lspec.normalColor = getName(opt->palette.color(QPalette::Active,QPalette::ButtonText));
+             lspec.normalInactiveColor = getName(opt->palette.color(QPalette::Inactive,QPalette::ButtonText));
++            lspec.normalBottomColor = lspec.normalInactiveBottomColor = QString();
+           }
+         }
+ 
+@@ -10635,7 +10881,7 @@
+               fspec.top = fspec.bottom = 0;
+             }
+             /* draw the focus rect around the arrow */
+-            if (opt->state & State_HasFocus)
++            if ((opt->state & State_HasFocus) && tspec_.text_focus_ring <= 0)
+             {
+               QRect focusRect = alignedRect(option->direction,
+                                             iAlignment,
+@@ -11105,6 +11351,21 @@
+       const QStyleOptionSpinBox *opt =
+         qstyleoption_cast<const QStyleOptionSpinBox*>(option);
+ 
++      if (opt && hasSpinStepper(option,widget))
++      { // the field is drawn by its line edit
++        const QString inactive = isWidgetInactive(widget) ? KSL("-inactive") : QString();
++        for (const QStyle::SubControl part : {SC_SpinBoxUp, SC_SpinBoxDown})
++        {
++          const bool up = part == SC_SpinBoxUp;
++          const QString status = !(option->state & State_Enabled) ? KSL("disabled")
++                                 : (opt->activeSubControls & part) && (option->state & State_Sunken)
++                                   ? KSL("pressed") : KSL("normal");
++          const QString name = KSL("stepper-") + (up ? KSL("up-") : KSL("down-")) + status;
++          renderElement(painter, elementExists(name+inactive) ? name+inactive : name,
++                        subControlRect(CC_SpinBox,opt,part,widget));
++        }
++        break;
++      }
+       if (opt) {
+         /* workaround for a bug in LibreOffice's Qt skin */
+         if (isLibreoffice_ && widget == nullptr)
+@@ -11622,8 +11883,11 @@
+             }
+             QRect r = o.rect.adjusted(rtl ? editWidth : 0, 0, rtl ? 0 : -editWidth, 0);
+             /* integrate the arrow part if the combo isn't editable or is fully drawn as a lineedit */
+-            if (!opt->editable || (cb && !cb->lineEdit()) || tspec_.combo_as_lineedit)
++            if (!opt->editable || (cb && !cb->lineEdit())
++                || (tspec_.combo_as_lineedit && !tspec_.combo_lineedit_button))
++            {
+               r = r.united(arrowRect);
++            }
+             if (!(opt->editable
+                   // nothing should be drawn here if the lineedit is transparent (as in Cantata)
+                   && cb && cb->lineEdit()
+@@ -11856,6 +12120,7 @@
+                   renderInterior(painter,r,fspec,ispec,ispec.element+"-focus");
+               }
+               else
++              if (tspec_.text_focus_ring <= 0)
+               {
+                 QRect focusRect;
+                 if (fspec.expansion > 0)
+@@ -13353,6 +13618,8 @@
+ 
+     case PM_FocusFrameVMargin :
+     case PM_FocusFrameHMargin : {
++      if (tspec_.text_focus_ring > 0 && option && qobject_cast<const QFocusFrame*>(option->styleObject))
++        return tspec_.text_focus_ring;
+       int margin = 0;
+       /* This is for putting the viewitem's text and icon
+          inside its (forced) frame. Apart from viewitems,
+@@ -14043,6 +14310,11 @@
+           extraWidth = fspec.left + lspec.left + fspec.right + lspec.right
+                        + (sspecLE.incrementW ? sspecLE.minW : 0);
+         }
++        else if (hasSpinStepper(option,widget))
++        {
++          extraWidth = fspec.left + lspec.left + lspec.right + fspec.right
++                       + tspec_.spin_stepper_width + SPIN_STEPPER_GAP;
++        }
+         else if (tspec_.vertical_spin_indicators || isKisSlider1)
+           extraWidth = fspec.left + tspec_.spin_button_width + fspec.right;
+         else
+@@ -14077,6 +14349,8 @@
+ 
+         s = s.expandedTo(QSize(0, // minW doesn't have meaning here
+                                sspec.minH + (sspec.incrementH ? s.height() : 0)));
++        if (hasSpinStepper(option,widget))
++          s = s.expandedTo(QSize(0, tspec_.spin_stepper_height));
+       }
+ 
+       QSize defaultSize(0, 0); // is calculated as in qcommonstyle.cpp
+@@ -14233,7 +14507,9 @@
+             s = s + QSize(lspec.tispace, 0);
+           /* take into account the boldness of default button text
+              and also the possibility of boldness in general */
+-          if ((opt->features & QStyleOptionButton::AutoDefaultButton) || lspec.boldFont)
++          if ((!hspec_.normal_default_pushbutton
++               && (opt->features & QStyleOptionButton::AutoDefaultButton))
++              || lspec.boldFont)
+           {
+             QFont f;
+             if (widget) f = widget->font();
+@@ -15031,6 +15307,16 @@
+ 
+ QRect Style::subElementRect(QStyle::SubElement element, const QStyleOption *option, const QWidget *widget) const
+ {
++  if (tspec_.textless_progressbar)
++  {
++    const QStyleOptionProgressBar *bar = qstyleoption_cast<const QStyleOptionProgressBar*>(option);
++    if (bar && bar->textVisible)
++    {
++      QStyleOptionProgressBar textless(*bar);
++      textless.textVisible = false;
++      return subElementRect(element, &textless, widget);
++    }
++  }
+   switch (element) {
+     case SE_CheckBoxFocusRect :
+     case SE_RadioButtonFocusRect : {
+@@ -15926,6 +16212,21 @@
+       break;
+ 
+     case CC_SpinBox : {
++      if (hasSpinStepper(option,widget))
++      { // the stepper stands apart, centred on the field
++        const int sw = tspec_.spin_stepper_width;
++        const int sh = tspec_.spin_stepper_height > 0 ? qMin(tspec_.spin_stepper_height,h) : h;
++        const int top = y + (h-sh)/2;
++        QRect r;
++        switch (subControl) {
++          case SC_SpinBoxFrame : return option->rect;
++          case SC_SpinBoxEditField : r = QRect(x, y, w-sw-SPIN_STEPPER_GAP, h); break;
++          case SC_SpinBoxUp : r = QRect(x+w-sw, top, sw, sh/2); break;
++          case SC_SpinBoxDown : r = QRect(x+w-sw, top+sh/2, sw, sh-sh/2); break;
++          default : return QRect();
++        }
++        return visualRect(option->direction, option->rect, r);
++      }
+       int sw = tspec_.spin_button_width;
+       const QAbstractSpinBox *sb = qobject_cast<const QAbstractSpinBox*>(widget);
+       frame_spec fspec = getFrameSpec(QStringLiteral("IndicatorSpinBox"));
+@@ -16793,6 +17094,16 @@
+   if (!(flags & Qt::AlignVertical_Mask))
+     flags |= Qt::AlignVCenter;
+ 
++  if (tspec_.smooth_item_text)
++  {
++    const QBrush brush = textRole == QPalette::NoRole ? painter->pen().brush() : pal.brush(textRole);
++    if (brush.style() == Qt::SolidPattern
++        && drawSmoothText(painter, rect, flags, text, brush.color(), QColor(), QColor(), 0, true))
++    {
++      return;
++    }
++  }
++
+   QCommonStyle::drawItemText(painter, rect, flags, pal, enabled, text, textRole);
+ }
+ 
+diff -ruN a/Kvantum/style/qt5/Kvantum5.h b/Kvantum/style/qt5/Kvantum5.h
+--- a/Kvantum/style/qt5/Kvantum5.h
++++ b/Kvantum/style/qt5/Kvantum5.h
+@@ -19,6 +19,7 @@
+ #define KVANTUM_H
+ 
+ #include <QCommonStyle>
++#include <QFocusFrame>
+ #include <QMap>
+ #include <QItemDelegate>
+ #include <QAbstractItemView>
+@@ -369,6 +370,10 @@
+     /* Is the window of this widget inactive? */
+     bool isWidgetInactive(const QWidget *widget) const;
+ 
++    bool hasSpinStepper(const QStyleOption *option, const QWidget *widget) const;
++    void followTextFocus(QWidget *now);
++    void giveTextSelectionColors(QWidget *widget) const;
++
+     /* Used only with combo menus. */
+     bool hasParent(const QWidget *widget, const char *className) const
+     {
+@@ -461,6 +466,7 @@
+     /* The widget whose state change is animated */
+     QPointer<QWidget> animatedWidget_, animatedWidgetOut_;
+     QHash<QWidget*, QPointer<QWidget>> popupOrigins_;
++    QPointer<QFocusFrame> textFocusRing_;
+ 
+     /* List of menus that are moved because of their shadows. */
+     QSet<const QWidget*> movedMenus_;
+diff -ruN a/Kvantum/style/qt5/polishing5.cpp b/Kvantum/style/qt5/polishing5.cpp
+--- a/Kvantum/style/qt5/polishing5.cpp
++++ b/Kvantum/style/qt5/polishing5.cpp
+@@ -49,6 +49,25 @@
+ /* WARNING: For easily distinguishing animated widgets (-> "eventFiltering.cpp")
+             from others that also have event filter, event filters should be
+             installed with care. */
++/* selected text in fields has colours of its own, apart from selected items */
++void Style::giveTextSelectionColors(QWidget *widget) const
++{
++  const QColor color = getFromRGBA(cspec_.textSelectionColor);
++  if (!color.isValid())
++    return;
++  const QColor inactive = getFromRGBA(cspec_.inactiveTextSelectionColor);
++  const QColor text = getFromRGBA(cspec_.textSelectionTextColor);
++  QPalette palette = widget->palette();
++  palette.setColor(QPalette::Active, QPalette::Highlight, color);
++  palette.setColor(QPalette::Inactive, QPalette::Highlight, inactive.isValid() ? inactive : color);
++  if (text.isValid())
++  {
++    palette.setColor(QPalette::Active, QPalette::HighlightedText, text);
++    palette.setColor(QPalette::Inactive, QPalette::HighlightedText, text);
++  }
++  widget->setPalette(palette);
++}
++
+ void Style::polish(QWidget *widget)
+ {
+   if (!widget) return;
+@@ -56,7 +75,11 @@
+   /* Reset the palette if the widget doesn't have a separate palette.
+      This will be useful if the style changes to Kvantum in runtime. */
+   if (!widget->testAttribute(Qt::WA_SetPalette))
++  {
+     widget->setPalette(QPalette());
++    if (qobject_cast<QLineEdit*>(widget) || widget->inherits("QTextEdit") || widget->inherits("QPlainTextEdit"))
++      giveTextSelectionColors(widget);
++  }
+ 
+   QWidget *pw = widget->parentWidget();
+ 
+@@ -572,7 +595,7 @@
+            || qobject_cast<QSlider*>(widget))
+   {
+     widget->setAttribute(Qt::WA_Hover, true);
+-    if (tspec_.animate_states)
++    if (tspec_.animate_states || tspec_.text_focus_ring > 0)
+       widget->installEventFilter(this);
+     /* set an appropriate vertical margin for combo popup items */
+     if (QComboBox *combo = qobject_cast<QComboBox*>(widget))
+@@ -707,7 +730,7 @@
+   }
+   else if (qobject_cast<QCommandLinkButton*>(widget))
+     widget->installEventFilter(this); // to paint it
+-  else if ((tspec_.animate_states &&
++  else if (((tspec_.animate_states || tspec_.text_focus_ring > 0) &&
+             (qobject_cast<QPushButton*>(widget)
+              || (qobject_cast<QToolButton*>(widget)
+                  && !qobject_cast<QLineEdit*>(pw)) // exclude line-edit clear buttons
+diff -ruN a/Kvantum/style/qt5/rendering5.cpp b/Kvantum/style/qt5/rendering5.cpp
+--- a/Kvantum/style/qt5/rendering5.cpp
++++ b/Kvantum/style/qt5/rendering5.cpp
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "Kvantum5.h"
++#include "../smoothtext.h"
+ 
+ #include <QSvgRenderer>
+ #include <QPixmapCache>
+@@ -1033,33 +1034,55 @@
+     }
+ 
+     QColor normalColor = getFromRGBA(lspec.normalColor);
+-    if (state != 0 && !(isPlasma_ && tialign == Qt::ToolButtonIconOnly))
++    QColor disabledCol;
++    if (isInactive)
++      disabledCol = getFromRGBA(lspec.disabledInactiveColor);
++    if (!disabledCol.isValid())
++      disabledCol = getFromRGBA(lspec.disabledColor);
++    if ((state != 0 || disabledCol.isValid())
++        && !(isPlasma_ && tialign == Qt::ToolButtonIconOnly))
+     {
+       QColor txtCol;
++      QColor bottomCol;
++      /* an inactive bottom falls back to the active one */
++      auto pickBottom = [&](const QString &inactive, const QString &active) {
++        if (isInactive)
++          bottomCol = getFromRGBA(inactive);
++        if (!bottomCol.isValid())
++          bottomCol = getFromRGBA(active);
++      };
+       switch (state) {
++        case 0:
++          txtCol = disabledCol;
++          pickBottom(lspec.disabledInactiveBottomColor, lspec.disabledBottomColor);
++          break;
+         case 1:
+           if (isInactive)
+             txtCol = getFromRGBA(lspec.normalInactiveColor);
+           if (!txtCol.isValid())
+             txtCol = normalColor;
++          pickBottom(lspec.normalInactiveBottomColor, lspec.normalBottomColor);
+           break;
+         case 2 :
+           if (isInactive)
+             txtCol = getFromRGBA(lspec.focusInactiveColor);
+           if (!txtCol.isValid())
+             txtCol = getFromRGBA(lspec.focusColor);
++          pickBottom(lspec.focusInactiveBottomColor, lspec.focusBottomColor);
+           break;
+         case 3 :
+           if (isInactive)
+             txtCol = getFromRGBA(lspec.pressInactiveColor);
+           if (!txtCol.isValid())
+             txtCol = getFromRGBA(lspec.pressColor);
++          pickBottom(lspec.pressInactiveBottomColor, lspec.pressBottomColor);
+           break;
+         case 4 :
+           if (isInactive)
+             txtCol = getFromRGBA(lspec.toggleInactiveColor);
+           if (!txtCol.isValid())
+             txtCol = getFromRGBA(lspec.toggleColor);
++          pickBottom(lspec.toggleInactiveBottomColor, lspec.toggleBottomColor);
+           break;
+         default : // -1
+           if (isInactive)
+@@ -1074,9 +1097,9 @@
+                                                       : QPalette::Active,
+                                            textRole);
+ 
++      QColor shadowColor;
+       if (lspec.hasShadow)
+       {
+-        QColor shadowColor;
+         if (isInactive)
+         {
+           shadowColor = getFromRGBA(lspec.inactiveShadowColor);
+@@ -1085,13 +1108,23 @@
+         }
+         else
+           shadowColor = getFromRGBA(lspec.shadowColor);
+-
++        if (lspec.a < 255)
++          shadowColor.setAlpha(lspec.a);
+         /* the shadow should have enough contrast with the text */
+-        if (enoughContrast(txtCol, shadowColor))
++        if (!enoughContrast(txtCol, shadowColor))
++          shadowColor = QColor();
++      }
++
++      /* smooth text has one shadow straight below it */
++      if (!(lspec.smoothText
++            && (!shadowColor.isValid() || (lspec.xshift == 0 && lspec.depth == 1))
++            && drawSmoothText(painter, rtext, talign, text, txtCol, bottomCol,
++                              shadowColor, lspec.yshift,
++                              !(state >= 0 && (lspec.smoothThin & (1 << state))))))
++      {
++        if (shadowColor.isValid())
+         {
+           painter->save();
+-          if (lspec.a < 255)
+-            shadowColor.setAlpha(lspec.a);
+           painter->setOpacity(shadowColor.alphaF());
+           shadowColor.setAlpha(255);
+           painter->setPen(shadowColor);
+@@ -1104,14 +1137,33 @@
+           }
+           painter->restore();
+         }
+-      }
+ 
+-      painter->save();
+-      painter->setOpacity(txtCol.alphaF());
+-      txtCol.setAlpha(255);
+-      painter->setPen(txtCol);
+-      painter->drawText(rtext,talign,text);
+-      painter->restore();
++        painter->save();
++        painter->setOpacity(txtCol.alphaF());
++        txtCol.setAlpha(255);
++        if (bottomCol.isValid())
++        {
++          /* the gradient spans the ink of the text, top to bottom, on whole pixels */
++          QRect ink = painter->boundingRect(rtext,talign,text);
++          if (!text.contains(QLatin1Char('\n')))
++          {
++            QFontMetrics fm(painter->font());
++            int baseline = ink.top() + fm.ascent();
++            QRect tight = fm.tightBoundingRect(text);
++            ink.setTop(baseline + tight.top());
++            ink.setBottom(baseline + tight.bottom());
++          }
++          bottomCol.setAlpha(255);
++          QLinearGradient gradient(0, ink.top(), 0, ink.bottom() + 1);
++          gradient.setColorAt(0, txtCol);
++          gradient.setColorAt(1, bottomCol);
++          painter->setPen(QPen(QBrush(gradient), 1));
++        }
++        else
++          painter->setPen(txtCol);
++        painter->drawText(rtext,talign,text);
++        painter->restore();
++      }
+       if (lspec.boldFont)
+         painter->restore();
+       if (lspec.italicFont)
+diff -ruN a/Kvantum/style/qt5/specs5.h b/Kvantum/style/qt5/specs5.h
+--- a/Kvantum/style/qt5/specs5.h
++++ b/Kvantum/style/qt5/specs5.h
+@@ -99,6 +99,22 @@
+   bool spread_progressbar;
+   /* thin progressbars? */
+   int progressbar_thickness;
++  /* no percentage on progress bars */
++  bool textless_progressbar;
++  /* an editable combo drawn as a lineedit keeps a drop-down button beside it */
++  bool combo_lineedit_button;
++  /* size of a stepper drawn apart from the field of a spin box, 0 for none */
++  int spin_stepper_width;
++  int spin_stepper_height;
++  /* pixels per second that the fill and the busy pattern move along, 0 keeps them still */
++  int progressbar_fill_speed;
++  int progressbar_busy_speed;
++  /* milliseconds the default button takes to fade to its pulsed look and back, 0 for none */
++  int default_button_pulse;
++  /* width of the ring around a text field being typed in, 0 for none */
++  int text_focus_ring;
++  /* text that widgets hand to the style on one line is drawn as smooth labels are */
++  bool smooth_item_text;
+   /* spread a header so that its interior meets its view frame if possible? */
+   bool spread_header;
+   /* enable mouse tracking in menubars? */
+@@ -251,6 +267,10 @@
+   QString tooltipTextColor;
+   QString highlightTextColor;
+   QString inactiveHighlightTextColor;
++  /* selected text in text fields, apart from selected items */
++  QString textSelectionColor;
++  QString inactiveTextSelectionColor;
++  QString textSelectionTextColor;
+   QString linkColor;
+   QString linkVisitedColor;
+   QString progressIndicatorTextColor;
+@@ -392,6 +412,24 @@
+   /* toggled text color */
+   QString toggleColor;
+   QString toggleInactiveColor;
++  /* disabled text color, the stock dimmed color if empty */
++  QString disabledColor;
++  QString disabledInactiveColor;
++  /* bottom colors of vertical text gradients, the colors above are their tops */
++  QString normalBottomColor;
++  QString normalInactiveBottomColor;
++  QString focusBottomColor;
++  QString focusInactiveBottomColor;
++  QString pressBottomColor;
++  QString pressInactiveBottomColor;
++  QString toggleBottomColor;
++  QString toggleInactiveBottomColor;
++  QString disabledBottomColor;
++  QString disabledInactiveBottomColor;
++  /* widen stems and filter each color channel on its own? */
++  bool smoothText;
++  /* the states whose smooth text keeps its own stems, a bit for each state's number */
++  int smoothThin;
+   /* use bold font? */
+   bool boldFont;
+   /* the weight of the bold font (if any) */
+@@ -441,6 +479,8 @@
+ }
+ 
+ static inline void default_label_spec(label_spec &lspec) {
++  lspec.smoothText = false;
++  lspec.smoothThin = 0;
+   lspec.boldFont = false;
+   lspec.boldness = QFont::Bold;
+   lspec.italicFont = false;
+@@ -490,6 +530,15 @@
+   tspec.toolbutton_style = 0;
+   tspec.spread_progressbar = false;
+   tspec.progressbar_thickness = 0;
++  tspec.textless_progressbar = false;
++  tspec.combo_lineedit_button = false;
++  tspec.spin_stepper_width = 0;
++  tspec.spin_stepper_height = 0;
++  tspec.progressbar_fill_speed = 0;
++  tspec.progressbar_busy_speed = 0;
++  tspec.default_button_pulse = 0;
++  tspec.text_focus_ring = 0;
++  tspec.smooth_item_text = false;
+   tspec.spread_header = false;
+   tspec.menubar_mouse_tracking = true;
+   tspec.hasCompositor = false;
+diff -ruN a/Kvantum/style/qt5/ThemeConfig5.cpp b/Kvantum/style/qt5/ThemeConfig5.cpp
+--- a/Kvantum/style/qt5/ThemeConfig5.cpp
++++ b/Kvantum/style/qt5/ThemeConfig5.cpp
+@@ -26,7 +26,6 @@
+ #include <X11/Xatom.h>
+ #endif
+ 
+-#define KSL(x) QStringLiteral(x)
+ 
+ namespace Kvantum {
+ 
+@@ -400,6 +399,49 @@
+       r.toggleInactiveColor = v.toString();
+     }
+ 
++    v = getValue(elementName,KSL("text.smooth"), i);
++    r.smoothText = v.toBool();
++    v = getValue(elementName,KSL("text.smooth.thin"), i);
++    if (v.isValid())
++    {
++      /* in the order of the states' numbers */
++      static const QStringList states = {KSL("disabled"), KSL("normal"), KSL("focus"),
++                                         KSL("press"), KSL("toggle")};
++      const QStringList thin = v.toStringList();
++      for (const QString &name : thin)
++      {
++        const int state = states.indexOf(name.trimmed());
++        if (state >= 0)
++          r.smoothThin |= 1 << state;
++      }
++    }
++
++    v = getValue(elementName,KSL("text.disabled.color"), i);
++    r.disabledColor = v.toString();
++    v = getValue(elementName,KSL("text.disabled.inactive.color"), i);
++    r.disabledInactiveColor = v.toString();
++
++    v = getValue(elementName,KSL("text.normal.bottom.color"), i);
++    r.normalBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.normal.inactive.bottom.color"), i);
++    r.normalInactiveBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.focus.bottom.color"), i);
++    r.focusBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.focus.inactive.bottom.color"), i);
++    r.focusInactiveBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.press.bottom.color"), i);
++    r.pressBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.press.inactive.bottom.color"), i);
++    r.pressInactiveBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.toggle.bottom.color"), i);
++    r.toggleBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.toggle.inactive.bottom.color"), i);
++    r.toggleInactiveBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.disabled.bottom.color"), i);
++    r.disabledBottomColor = v.toString();
++    v = getValue(elementName,KSL("text.disabled.inactive.bottom.color"), i);
++    r.disabledInactiveBottomColor = v.toString();
++
+     /* because finding longest texts of combo boxes isn't CPU-friendly and since
+        combos can have menu popups, we don't make menu and combo texts bold or italic */
+     if (elementName != "MenuItem"
+@@ -847,6 +889,33 @@
+       r.progressbar_thickness = qMax(v.toInt(),0);
+   }
+ 
++  v = getValue(KSL("General"),KSL("textless_progressbar"));
++  r.textless_progressbar = v.toBool();
++
++  v = getValue(KSL("General"),KSL("spin_stepper_width"));
++  r.spin_stepper_width = qBound(0,v.toInt(),64);
++
++  v = getValue(KSL("General"),KSL("spin_stepper_height"));
++  r.spin_stepper_height = qBound(0,v.toInt(),64);
++
++  v = getValue(KSL("General"),KSL("combo_lineedit_button"));
++  r.combo_lineedit_button = v.toBool();
++
++  v = getValue(KSL("General"),KSL("progressbar_fill_speed"));
++  r.progressbar_fill_speed = qBound(0,v.toInt(),1000);
++
++  v = getValue(KSL("General"),KSL("progressbar_busy_speed"));
++  r.progressbar_busy_speed = qBound(0,v.toInt(),1000);
++
++  v = getValue(KSL("General"),KSL("default_button_pulse"));
++  r.default_button_pulse = qBound(0,v.toInt(),10000);
++
++  v = getValue(KSL("General"),KSL("text_focus_ring"));
++  r.text_focus_ring = qBound(0,v.toInt(),8);
++
++  v = getValue(KSL("General"),KSL("smooth_item_text"));
++  r.smooth_item_text = v.toBool();
++
+   v = getValue(KSL("General"),KSL("spread_header"));
+   r.spread_header = v.toBool();
+ 
+@@ -1106,6 +1175,15 @@
+   v = getValue(KSL("GeneralColors"),KSL("inactive.highlight.text.color"));
+   r.inactiveHighlightTextColor = v.toString();
+ 
++  v = getValue(KSL("GeneralColors"),KSL("text.selection.color"));
++  r.textSelectionColor = v.toString();
++
++  v = getValue(KSL("GeneralColors"),KSL("inactive.text.selection.color"));
++  r.inactiveTextSelectionColor = v.toString();
++
++  v = getValue(KSL("GeneralColors"),KSL("text.selection.text.color"));
++  r.textSelectionTextColor = v.toString();
++
+   v = getValue(KSL("GeneralColors"),KSL("link.color"));
+   r.linkColor = v.toString();
+ 
+diff -ruN a/Kvantum/style/qt5/ThemeConfig5.h b/Kvantum/style/qt5/ThemeConfig5.h
+--- a/Kvantum/style/qt5/ThemeConfig5.h
++++ b/Kvantum/style/qt5/ThemeConfig5.h
+@@ -20,6 +20,9 @@
+ 
+ #include "specs5.h"
+ 
++#define KSL(x) QStringLiteral(x)
++#define KL1(x) QLatin1String(x)
++
+ QT_BEGIN_NAMESPACE
+ class QSettings;
+ QT_END_NAMESPACE

@@ -1,0 +1,357 @@
+From 2a74f6cf3db97dadc31de6b8acf45de6491be315 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Mon, 28 Dec 2026 14:11:02 +0100
+Subject: [PATCH] Draw menus, menu bars and tooltips with the widget style
+
+---
+ org.kde.desktop/Menu.qml          | 19 ++++++++----
+ org.kde.desktop/MenuBar.qml       |  6 ++--
+ org.kde.desktop/MenuBarItem.qml   | 21 +++++++------
+ org.kde.desktop/MenuItem.qml      | 49 ++++++++++++++++---------------
+ org.kde.desktop/MenuSeparator.qml |  6 ++--
+ org.kde.desktop/ToolTip.qml       | 13 ++++----
+ plugin/kquickstyleitem.cpp        | 14 +++++++--
+ plugin/kquickstyleitem_p.h        |  1 +
+ 8 files changed, 75 insertions(+), 54 deletions(-)
+
+diff --git a/org.kde.desktop/Menu.qml b/org.kde.desktop/Menu.qml
+index 5070fde..9e9cdac 100644
+--- a/org.kde.desktop/Menu.qml
++++ b/org.kde.desktop/Menu.qml
+@@ -27,7 +27,8 @@ T.Menu {
+     rightPadding: (scrollbar.visible &&  !mirrored) ? scrollbar.width : undefined
+     leftPadding: (scrollbar.visible &&  mirrored) ? scrollbar.width : undefined
+     horizontalPadding: style.pixelMetric("menuhmargin")
+-    verticalPadding: style.pixelMetric("menuvmargin")
++    // a picked row stays clear of the rounded corners
++    verticalPadding: Math.max(Kirigami.Units.cornerRadius, style.pixelMetric("menuvmargin"))
+ 
+     property Item __style: StylePrivate.StyleItem {
+         id: style
+@@ -125,17 +126,25 @@ T.Menu {
+         }
+     }
+ 
+-    background: Kirigami.ShadowedRectangle {
++    background: Kirigami.ShadowedTexture {
+         radius: Kirigami.Units.cornerRadius
+         implicitWidth: Kirigami.Units.gridUnit * 8
+         color: Kirigami.Theme.backgroundColor
+ 
+-        border.color: Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, Kirigami.Theme.frameContrast)
+-        border.width: 1
+-
+         shadow.xOffset: 0
+         shadow.yOffset: 2
+         shadow.color: Qt.rgba(0, 0, 0, 0.3)
+         shadow.size: 8
++
++        source: ShaderEffectSource {
++            sourceItem: panel
++            hideSource: true
++        }
++
++        StylePrivate.StyleItem {
++            id: panel
++            anchors.fill: parent
++            elementType: "menu"
++        }
+     }
+ }
+diff --git a/org.kde.desktop/MenuBar.qml b/org.kde.desktop/MenuBar.qml
+index 3fb5fd3..f4098a9 100644
+--- a/org.kde.desktop/MenuBar.qml
++++ b/org.kde.desktop/MenuBar.qml
+@@ -8,6 +8,7 @@
+ import QtQuick
+ import QtQuick.Templates as T
+ import org.kde.kirigami as Kirigami
++import org.kde.qqc2desktopstyle.private as StylePrivate
+ 
+ T.MenuBar {
+     id: controlRoot
+@@ -29,7 +30,8 @@ T.MenuBar {
+         }
+     }
+ 
+-    background: Rectangle {
+-        color: Kirigami.Theme.backgroundColor
++    background: StylePrivate.StyleItem {
++        elementType: "menubar"
++        control: controlRoot
+     }
+ }
+diff --git a/org.kde.desktop/MenuBarItem.qml b/org.kde.desktop/MenuBarItem.qml
+index c2f42d5..b8d7d93 100644
+--- a/org.kde.desktop/MenuBarItem.qml
++++ b/org.kde.desktop/MenuBarItem.qml
+@@ -9,6 +9,7 @@
+ import QtQuick
+ import QtQuick.Templates as T
+ import org.kde.kirigami as Kirigami
++import org.kde.qqc2desktopstyle.private as StylePrivate
+ 
+ T.MenuBarItem {
+     id: controlRoot
+@@ -39,24 +40,22 @@ T.MenuBarItem {
+     contentItem: Label {
+         text: controlRoot.Kirigami.MnemonicData.richTextLabel
+         font: controlRoot.font
+-        color: controlRoot.hovered && !controlRoot.pressed ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
++        color: controlRoot.down || controlRoot.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+         elide: Text.ElideRight
+         visible: controlRoot.text
+         horizontalAlignment: Text.AlignHCenter
+         verticalAlignment: Text.AlignVCenter
+     }
+ 
+-    background: Rectangle {
++    background: StylePrivate.StyleItem {
+         implicitWidth: 40
+         implicitHeight: Kirigami.Units.gridUnit + 2 * Kirigami.Units.smallSpacing
+-        color: Kirigami.Theme.highlightColor
+-        opacity: controlRoot.down || controlRoot.highlighted ? 0.7 : 0
+-
+-        Behavior on opacity {
+-            enabled: Kirigami.Units.shortDuration > 0
+-            NumberAnimation {
+-                duration: Kirigami.Units.shortDuration
+-            }
+-        }
++        elementType: "menubaritem"
++        control: controlRoot
++        enabled: controlRoot.enabled
++        selected: controlRoot.down || controlRoot.highlighted
++        sunken: selected
++        // the bar draws its own ground
++        visible: selected
+     }
+ }
+diff --git a/org.kde.desktop/MenuItem.qml b/org.kde.desktop/MenuItem.qml
+index a23172c..75ab0f2 100644
+--- a/org.kde.desktop/MenuItem.qml
++++ b/org.kde.desktop/MenuItem.qml
+@@ -11,7 +11,7 @@ import QtQuick
+ import QtQuick.Layouts
+ import QtQuick.Templates as T
+ import org.kde.kirigami as Kirigami
+-import org.kde.desktop.private as Private
++import org.kde.qqc2desktopstyle.private as StylePrivate
+ 
+ T.MenuItem {
+     id: controlRoot
+@@ -31,7 +31,7 @@ T.MenuItem {
+     height: visible ? undefined : 0
+ 
+     padding: Kirigami.Units.smallSpacing
+-    verticalPadding: Kirigami.Settings.hasTransientTouchInput ? 8 : 4 // Hardcoded to the Breeze theme value
++    verticalPadding: Kirigami.Settings.hasTransientTouchInput ? 8 : 0
+     hoverEnabled: !Kirigami.Settings.isMobile
+ 
+     Kirigami.MnemonicData.enabled: enabled && visible
+@@ -60,7 +60,7 @@ T.MenuItem {
+                 || (controlRoot.icon.name !== "" || controlRoot.icon.source.toString() !== "")
+             source: controlRoot.icon.name !== "" ? controlRoot.icon.name : controlRoot.icon.source
+             color: controlRoot.icon.color
+-            selected: controlRoot.pressed
++            selected: controlRoot.highlighted || controlRoot.down
+             Layout.preferredHeight: Kirigami.Settings.hasTransientTouchInput ? Kirigami.Units.iconSizes.smallMedium : Kirigami.Units.iconSizes.small
+             Layout.preferredWidth: Layout.preferredHeight
+         }
+@@ -71,7 +71,7 @@ T.MenuItem {
+ 
+             text: controlRoot.Kirigami.MnemonicData.richTextLabel
+             font: controlRoot.font
+-            color: controlRoot.pressed ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
++            color: controlRoot.highlighted || controlRoot.down ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+             elide: Text.ElideRight
+             visible: controlRoot.text
+             horizontalAlignment: Text.AlignLeft
+@@ -98,32 +98,33 @@ T.MenuItem {
+         }
+     }
+ 
+-    arrow: Kirigami.Icon {
+-        x: controlRoot.mirrored ? controlRoot.padding : controlRoot.width - width - controlRoot.padding
+-        y: controlRoot.topPadding + (controlRoot.availableHeight - height) / 2
+-        source: controlRoot.mirrored ? "go-next-symbolic-rtl" : "go-next-symbolic"
+-        width: Kirigami.Units.iconSizes.small
+-        height: width
++    // the style draws both with the row, these keep their room
++    arrow: Item {
++        implicitWidth: Kirigami.Units.iconSizes.small
+         visible: controlRoot.subMenu
+     }
+ 
+-    indicator: Private.CheckIndicator {
+-        x: controlRoot.mirrored ? controlRoot.width - width - controlRoot.rightPadding : controlRoot.leftPadding
+-        y: controlRoot.topPadding + (controlRoot.availableHeight - height) / 2
+-
+-        drawIcon: false // We're drawing it ourselves in this control
+-
++    indicator: Item {
++        implicitWidth: style.pixelMetric("indicatorwidth")
++        implicitHeight: style.pixelMetric("indicatorheight")
+         visible: controlRoot.checkable
+-        on: controlRoot.checked
+-        control: controlRoot
+     }
+ 
+-    background: Rectangle {
++    background: StylePrivate.StyleItem {
++        id: style
++
+         implicitWidth: Kirigami.Units.gridUnit * 8
+-        opacity: (controlRoot.highlighted || controlRoot.down) ? 1 : 0
+-        color: controlRoot.pressed ? Kirigami.Theme.focusColor : Qt.alpha(Kirigami.Theme.focusColor, 0.3);
+-        border.color: Kirigami.Theme.focusColor
+-        border.width: 1
+-        radius: Kirigami.Units.cornerRadius
++        elementType: "menuitem"
++        control: controlRoot
++        enabled: controlRoot.enabled
++        selected: controlRoot.highlighted || controlRoot.down
++        properties: {
++            "type": controlRoot.subMenu ? 2 : 1,
++            "checkable": controlRoot.checkable,
++            "checked": controlRoot.checked,
++            "exclusive": controlRoot.autoExclusive
++                || (controlRoot.action?.T.ActionGroup.group?.exclusive ?? false)
++                || (controlRoot.T.ButtonGroup.group?.exclusive ?? false),
++        }
+     }
+ }
+diff --git a/org.kde.desktop/MenuSeparator.qml b/org.kde.desktop/MenuSeparator.qml
+index bb27754..81f45a5 100644
+--- a/org.kde.desktop/MenuSeparator.qml
++++ b/org.kde.desktop/MenuSeparator.qml
+@@ -10,6 +10,7 @@
+ import QtQuick
+ import QtQuick.Templates as T
+ import org.kde.kirigami as Kirigami
++import org.kde.qqc2desktopstyle.private as StylePrivate
+ 
+ T.MenuSeparator {
+     id: controlRoot
+@@ -23,11 +24,12 @@ T.MenuSeparator {
+     // RESET method so that width would follow implicit width automatically.
+     width: parent?.width
+ 
+-    verticalPadding: Math.round(Kirigami.Units.smallSpacing / 2)
+     hoverEnabled: false
+     focusPolicy: Qt.NoFocus
+ 
+-    contentItem: Kirigami.Separator {
++    contentItem: StylePrivate.StyleItem {
++        elementType: "menuitem"
++        properties: { "type": 0 }
+         // same as MenuItem background
+         implicitWidth: Kirigami.Units.gridUnit * 8
+     }
+diff --git a/org.kde.desktop/ToolTip.qml b/org.kde.desktop/ToolTip.qml
+index fe4c53c..f0cb33a 100644
+--- a/org.kde.desktop/ToolTip.qml
++++ b/org.kde.desktop/ToolTip.qml
+@@ -9,6 +9,7 @@
+ import QtQuick
+ import QtQuick.Templates as T
+ import org.kde.kirigami as Kirigami
++import org.kde.qqc2desktopstyle.private as StylePrivate
+ 
+ T.ToolTip {
+     id: control
+@@ -96,10 +97,8 @@ T.ToolTip {
+         }
+     }
+ 
+-    // TODO: Consider replacing this with a StyleItem
+     background: Kirigami.ShadowedRectangle {
+-        radius: Kirigami.Units.cornerRadius
+-        color: Kirigami.Theme.backgroundColor
++        color: "transparent"
+         Kirigami.Theme.colorSet: control.Kirigami.Theme.colorSet
+ 
+         // Roughly but doesn't exactly match the medium shadow setting for Breeze menus/tooltips.
+@@ -109,9 +108,9 @@ T.ToolTip {
+         shadow.size: 16
+         shadow.color: Qt.rgba(0, 0, 0, 0.2)
+ 
+-        border.width: 1
+-        // TODO: Replace this with a frame or separator color role if that becomes a thing.
+-        // Matches the color used by Breeze::Style::drawPanelTipLabelPrimitive()
+-        border.color: Kirigami.ColorUtils.linearInterpolation(color, Kirigami.Theme.textColor, Kirigami.Theme.frameContrast)
++        StylePrivate.StyleItem {
++            anchors.fill: parent
++            elementType: "tooltip"
++        }
+     }
+ }
+diff --git a/plugin/kquickstyleitem.cpp b/plugin/kquickstyleitem.cpp
+index 28e3012..95b9ac8 100644
+--- a/plugin/kquickstyleitem.cpp
++++ b/plugin/kquickstyleitem.cpp
+@@ -493,6 +493,7 @@ void KQuickStyleItem::initStyleOption()
+         break;
+     }
+ 
++    case ToolTip:
+     case Frame: {
+         if (!m_styleoption) {
+             m_styleoption = new QStyleOptionFrame();
+@@ -592,7 +593,7 @@ void KQuickStyleItem::initStyleOption()
+                 }
+ 
+                 if (m_properties[QStringLiteral("checkable")].toBool()) {
+-                    opt->checked = on();
++                    opt->checked = m_properties[QStringLiteral("checked")].toBool();
+                     QVariant exclusive = m_properties[QStringLiteral("exclusive")];
+                     opt->checkType = exclusive.toBool() ? QStyleOptionMenuItem::Exclusive : QStyleOptionMenuItem::NonExclusive;
+                 }
+@@ -1464,9 +1465,11 @@ int KQuickStyleItem::pixelMetric(const QString &metric)
+     } else if (metric == QLatin1String("spacebelowmenubar")) {
+         return KQuickStyleItem::style()->styleHint(QStyle::SH_MainWindow_SpaceBelowMenuBar, m_styleoption);
+     } else if (metric == QLatin1String("menuhmargin")) {
+-        return KQuickStyleItem::style()->pixelMetric(QStyle::PM_MenuHMargin, nullptr);
++        const QStyleOptionMenuItem option;
++        return KQuickStyleItem::style()->pixelMetric(QStyle::PM_MenuHMargin, &option);
+     } else if (metric == QLatin1String("menuvmargin")) {
+-        return KQuickStyleItem::style()->pixelMetric(QStyle::PM_MenuVMargin, nullptr);
++        const QStyleOptionMenuItem option;
++        return KQuickStyleItem::style()->pixelMetric(QStyle::PM_MenuVMargin, &option);
+     } else if (metric == QLatin1String("menupanelwidth")) {
+         return KQuickStyleItem::style()->pixelMetric(QStyle::PM_MenuPanelWidth, nullptr);
+     } else if (metric == QLatin1String("submenuoverlap")) {
+@@ -1652,6 +1655,8 @@ void KQuickStyleItem::setElementType(const QString &str)
+         m_itemType = MenuBar;
+     } else if (str == QLatin1String("menubaritem")) {
+         m_itemType = MenuBarItem;
++    } else if (str == QLatin1String("tooltip")) {
++        m_itemType = ToolTip;
+     } else if (str == QLatin1String("delaybutton")) {
+         m_itemType = DelayButton;
+     } else {
+@@ -1801,6 +1806,9 @@ void KQuickStyleItem::paint(QPainter *painter)
+     case MenuBarItem:
+         KQuickStyleItem::style()->drawControl(QStyle::CE_MenuBarItem, m_styleoption, painter);
+         break;
++    case ToolTip:
++        KQuickStyleItem::style()->drawPrimitive(QStyle::PE_PanelTipLabel, m_styleoption, painter);
++        break;
+     case MenuItem:
+     case ComboBoxItem: { // fall through
+         QStyle::ControlElement menuElement =
+diff --git a/plugin/kquickstyleitem_p.h b/plugin/kquickstyleitem_p.h
+index a579a11..29dd5ec 100644
+--- a/plugin/kquickstyleitem_p.h
++++ b/plugin/kquickstyleitem_p.h
+@@ -140,6 +140,7 @@ public:
+         MacHelpButton,
+         MenuBar,
+         MenuBarItem,
++        ToolTip,
+         DelayButton,
+     };
+ 
+-- 
+2.98.0
+

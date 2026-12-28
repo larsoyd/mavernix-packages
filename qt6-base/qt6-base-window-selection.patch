@@ -1,0 +1,147 @@
+diff --git a/src/widgets/itemviews/qabstractitemview.cpp b/src/widgets/itemviews/qabstractitemview.cpp
+index ea4c1442360..d24c3ee7642 100644
+--- a/src/widgets/itemviews/qabstractitemview.cpp
++++ b/src/widgets/itemviews/qabstractitemview.cpp
+@@ -3908,6 +3908,17 @@ void QAbstractItemView::startDrag(Qt::DropActions supportedActions)
+ }
+ #endif // QT_CONFIG(draganddrop)
+ 
++// views of these classes, comma separated, look active while their window is
++static bool selectionFollowsWindow(const QAbstractItemView *view)
++{
++    const QByteArray names = qgetenv("QT_WINDOW_SELECTION_VIEWS");
++    for (const QByteArray &name : names.split(',')) {
++        if (view->inherits(name.constData()))
++            return true;
++    }
++    return false;
++}
++
+ /*!
+     \since 6.0
+ 
+@@ -3927,7 +3938,7 @@ void QAbstractItemView::initViewItemOption(QStyleOptionViewItem *option) const
+ 
+     // On mac the focus appearance follows window activation
+     // not widget activation
+-    if (!hasFocus())
++    if (!hasFocus() && !selectionFollowsWindow(this))
+         option->state &= ~QStyle::State_Active;
+ 
+     option->state &= ~QStyle::State_HasFocus;
+diff --git a/tests/auto/widgets/itemviews/qabstractitemview/tst_qabstractitemview.cpp b/tests/auto/widgets/itemviews/qabstractitemview/tst_qabstractitemview.cpp
+index d4648720270..f29163af554 100644
+--- a/tests/auto/widgets/itemviews/qabstractitemview/tst_qabstractitemview.cpp
++++ b/tests/auto/widgets/itemviews/qabstractitemview/tst_qabstractitemview.cpp
+@@ -15,6 +15,7 @@
+ #include <QListWidget>
+ #include <QProxyStyle>
+ #include <QPushButton>
++#include <QScopeGuard>
+ #include <QScrollBar>
+ #include <QScroller>
+ #include <QScrollerProperties>
+@@ -129,6 +130,7 @@ private slots:
+     void currentFollowsIndexWidget();
+     void checkFocusAfterActivationChanges_data();
+     void checkFocusAfterActivationChanges();
++    void selectionLookFollowsTheWindowWhenAsked();
+     void dragSelectAfterNewPress();
+     void dragWithSecondClick_data();
+     void dragWithSecondClick();
+@@ -2325,6 +2327,95 @@ public:
+ // due to a change in the active window then we need to check
+ // that the itemview gets focus once the activation is back
+ // on the original window.
++class OptionReadingView : public QListView
++{
++public:
++    using QListView::QListView;
++    bool looksActive() const
++    {
++        QStyleOptionViewItem option;
++        initViewItemOption(&option);
++        return option.state.testFlag(QStyle::State_Active);
++    }
++    bool marksFocus() const
++    {
++        QStyleOptionViewItem option;
++        initViewItemOption(&option);
++        return option.state.testFlag(QStyle::State_HasFocus);
++    }
++};
++
++class SourceListView : public OptionReadingView
++{
++    Q_OBJECT
++public:
++    using OptionReadingView::OptionReadingView;
++};
++
++class NestedSourceListView : public SourceListView
++{
++    Q_OBJECT
++public:
++    using SourceListView::SourceListView;
++};
++
++void tst_QAbstractItemView::selectionLookFollowsTheWindowWhenAsked()
++{
++    if (!QGuiApplicationPrivate::platformIntegration()->hasCapability(QPlatformIntegration::WindowActivation))
++        QSKIP("Window activation is not supported");
++
++    const char *const name = "QT_WINDOW_SELECTION_VIEWS";
++    const auto forget = qScopeGuard([name] { qunsetenv(name); });
++    qunsetenv(name);
++
++    QWidget otherTopLevel;
++    otherTopLevel.show();
++
++    QWidget w;
++    OptionReadingView *focused = new OptionReadingView(&w);
++    OptionReadingView *plain = new OptionReadingView(&w);
++    SourceListView *named = new SourceListView(&w);
++    NestedSourceListView *nested = new NestedSourceListView(&w);
++    plain->move(0, 150);
++    named->move(0, 300);
++    nested->move(0, 450);
++    w.show();
++    QVERIFY(QTest::qWaitForWindowActive(&w));
++    focused->setFocus();
++    QVERIFY(focused->hasFocus());
++
++    // stock: only the view that holds the focus looks active
++    QVERIFY(focused->looksActive());
++    QVERIFY(!plain->looksActive());
++    QVERIFY(!named->looksActive());
++
++    for (const char *other : {"", ",", "ListView", "SourceList", "OtherView", " SourceListView"}) {
++        qputenv(name, other);
++        QVERIFY2(!named->looksActive(), other);
++        QVERIFY2(!plain->looksActive(), other);
++    }
++
++    // a named class and its subclasses look active with their window, other views do not
++    qputenv(name, "OtherView,SourceListView");
++    QVERIFY(focused->looksActive());
++    QVERIFY(named->looksActive());
++    QVERIFY(nested->looksActive());
++    QVERIFY(!plain->looksActive());
++
++    // and not while another window is active
++    QApplicationPrivate::setActiveWindow(&otherTopLevel);
++    QTRY_COMPARE(QApplication::activeWindow(), &otherTopLevel);
++    QVERIFY(!named->looksActive());
++    QVERIFY(!nested->looksActive());
++    QVERIFY(!focused->looksActive());
++
++    // the focus mark stays the focused view's alone
++    QApplicationPrivate::setActiveWindow(&w);
++    QTRY_COMPARE(QApplication::activeWindow(), &w);
++    QVERIFY(named->looksActive());
++    QVERIFY(!named->marksFocus());
++}
++
+ void tst_QAbstractItemView::checkFocusAfterActivationChanges_data()
+ {
+     currentFollowsIndexWidget_data();

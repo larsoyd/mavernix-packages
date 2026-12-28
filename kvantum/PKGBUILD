@@ -1,0 +1,126 @@
+# Maintainer: Antonio Rojas <arojas@archlinux.org>
+# Maintainer: Bruno Pagani <archange@archlinux.org>
+
+pkgbase=kvantum
+pkgname=(kvantum
+         kvantum-qt5)
+pkgver=1.1.9
+pkgrel=1
+pkgdesc='SVG-based theme engine for Qt6 (including config tool and extra themes)'
+arch=(x86_64)
+url='https://github.com/tsujan/Kvantum'
+license=(GPL-3.0-or-later)
+depends=(glibc
+         libgcc
+         libstdc++
+         libx11)
+makedepends=(cmake
+             git
+             qt5-svg
+             qt5-tools
+             qt5-x11extras
+             kwindowsystem
+             qt6-svg
+             qt6-tools)
+source=(git+https://github.com/tsujan/Kvantum#tag=V$pkgver?signed)
+sha256sums=('cf302658285cc053689c13baaea46778b5abae0b505ed00874e1dadef5a0dd9b')
+validpgpkeys=(19DFDF3A579BD509DBB572D8BE793007AD22DF7E) # Pedram Pourang <tsujan2000@gmail.com>
+
+build() {
+  cmake -B build5 -S Kvantum/Kvantum \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DENABLE_QT5=ON
+  make -C build5
+
+  cmake -B build6 -S Kvantum/Kvantum \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  make -C build6
+}
+
+package_kvantum() {
+  depends+=(kwindowsystem
+            qt6-base
+            qt6-svg)
+  optdepends=('kvantum-qt5: Qt5 style')
+
+  DESTDIR="$pkgdir" cmake --install build6
+}
+
+package_kvantum-qt5() {
+  pkgdesc='SVG-based theme engine for Qt5'
+  depends+=(kvantum
+            qt5-base
+            qt5-svg
+            qt5-x11extras)
+
+  DESTDIR="$pkgdir" cmake --install build5/style
+}
+
+# local label text gradients, mavericks control parts, narrow icon buttons, grouped toolbar separators,
+# focus cross-fade, smooth label text, all of it in the qt5 style too,
+# control parts on whole pixels of a screen scaled between whole steps, in the qt6 style,
+# room for the text of list items whose delegate measures them itself, in the qt6 style,
+# and the menu panels and spin box fields of qt quick, in the qt6 style
+pkgrel+=.15
+# the smooth text check draws a glyph only a colour font has
+checkdepends+=(noto-fonts-emoji)
+source+=(kvantum-text-gradient.patch kvantum-gradient-test.cpp
+         kvantum-mavericks-controls.patch kvantum-mavericks-test.cpp
+         kvantum-icon-button.patch kvantum-icon-test.cpp
+         kvantum-toolbar-separators.patch kvantum-toolbar-sep-test.cpp
+         kvantum-mavericks-crossfade-focus.patch kvantum-crossfade-focus-test.cpp
+         kvantum-smooth-text.patch kvantum-smooth-test.cpp
+         kvantum-qt5.patch
+         kvantum-whole-pixels.patch kvantum-whole-pixel-test.cpp
+         kvantum-measured-items.patch kvantum-measured-items-test.cpp
+         kvantum-quick-controls.patch kvantum-quick-test.cpp)
+sha256sums+=('a651737268bddd4b97c942e7276799726a741ce282326cc2ff001f87d9256158'
+             '7aa7c29eca17b7fc1db33cf99ab664db0aa33f879198f3a69f03993d53ce3f22'
+             '9fa4491fff73733ee7af25594fc8c21bffcad2380f4e11a751c6817e8269cdb0'
+             '5398e956ce41e41232caea9102fcb5d74620db55175004d14f954fe7c856bbd1'
+             '33517149b84928893169e8df603595217a6af48228eaf3f70be953676d9cf795'
+             'd76bda6e6090f4e6f4bd8c28755f42e65f36ee35de8eb21f1a0e516c399db699'
+             '6f7e0a9ba60b304fed499eb9da647323337eb8d2e5e13b2d1cb852411ab2ebb0'
+             'c855e7f92ea17e3d4d9084e4b23ea0bf6b0627ad3b2acfcabeabbc0c5bec8857'
+             'c4ece27a60878ec3292a3818df285d4b206e6e27413219b064cb670bd9cb47a0'
+             '8446f73f140198643ba174429e86fbe58811c47247440cd569f0ec6a2b6331aa'
+             'de43af03a51d17aeab3d1dc60293fdf0cd3887f5c4c96100d4d25c3a6fe178f3'
+             'be8da0addc808e9a1cff1757f3d91c68d13a44065fc25fec0cc35d2ca0ec9e31'
+             '4f09728342f935c2540e5952c42e62d05f52e81cde27a508fa4eb9d9c4195f2f'
+             'a8557798a2e1d2bc739fb40ca42f2508ad4f9247c4d5769bfc26b1b0760789b8'
+             '12ddf51ae00f8c9db363160c97878222756ada5df81558a45f9c61cf7ba776ff'
+             '522637eba45f15decd47f60b93ffb3a095c4b042922c2ceff9f2c65e0da8370f'
+             '49f6137d16b7c0d08877ecc07734c7a4c9b474dc4c291de5e452a9c4924879fc'
+             '73e7eaec11827a1c8686a34df91d64c11dce9c24dce3a1c84a695b5489f91312'
+             '1de71112615eb5ec41ecd90c48c7d92c25ea631adb612242a8f7dd2666f36f1b')
+prepare() {
+  patch -d Kvantum -p1 < kvantum-text-gradient.patch
+  patch -d Kvantum -p1 < kvantum-mavericks-controls.patch
+  patch -d Kvantum -p1 < kvantum-icon-button.patch
+  patch -d Kvantum -p1 < kvantum-toolbar-separators.patch
+  patch -d Kvantum -p1 < kvantum-mavericks-crossfade-focus.patch
+  patch -d Kvantum -p1 < kvantum-smooth-text.patch
+  patch -d Kvantum -p1 < kvantum-qt5.patch
+  patch -d Kvantum -p1 < kvantum-whole-pixels.patch
+  patch -d Kvantum -p1 < kvantum-measured-items.patch
+  patch -d Kvantum -p1 < kvantum-quick-controls.patch
+}
+# draws labels and control parts through the built style, the gradient pass line is the rebuild's marker
+check() {
+  ulimit -c 0
+  local dir test qt rc=0 old=0
+  for qt in 6 5; do
+    for test in gradient mavericks icon toolbar-sep crossfade-focus smooth whole-pixel measured-items quick; do
+      [ $qt = 5 ] && [[ $test = whole-pixel || $test = measured-items || $test = quick ]] && continue
+      dir=$(mktemp -d -p /tmp) || return 1
+      mkdir -p "$dir/plugins/styles" "$dir/config"
+      cp build$qt/style/libkvantum.so "$dir/plugins/styles/"
+      g++ -std=c++17 -fPIC -o "$dir/$test-test" "kvantum-$test-test.cpp" $(pkg-config --cflags --libs Qt${qt}Widgets) || { rm -rf "$dir"; return 1; }
+      env -i HOME="$dir" TMPDIR=/tmp XDG_CONFIG_HOME="$dir/config" XDG_RUNTIME_DIR="$dir" PATH=/usr/bin \
+        QT_QPA_PLATFORM=offscreen QT_PLUGIN_PATH="$dir/plugins" timeout 60 "$dir/$test-test" || { rc=1; [ $qt = 5 ] && old=1; }
+      rm -rf "$dir"
+    done
+  done
+  [ $old = 0 ] && echo "[qt5] result=PASS checks=6"
+  return $rc
+}

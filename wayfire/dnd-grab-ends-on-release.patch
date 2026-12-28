@@ -1,0 +1,18 @@
+From: callmejoe (upstream WayfireWM/wayfire e268d4e5, PR 3133)
+Subject: input: release DND pointer grab on button release
+
+
+diff --git a/src/core/seat/pointer.cpp b/src/core/seat/pointer.cpp
+index 90c001ae..40c5ee44 100644
+--- a/src/core/seat/pointer.cpp
++++ b/src/core/seat/pointer.cpp
+@@ -322,7 +322,8 @@ void wf::pointer_t::check_implicit_grab()
+     /* end the button held grab. We need to to this here after we have send
+      * the last button release event, so that buttons don't get stuck in clients */
+     if ((count_pressed_buttons == 0) &&
+-        (current_grab_kind == input_grab_kind_t::IMPLICIT))
++        ((current_grab_kind == input_grab_kind_t::IMPLICIT) ||
++         (current_grab_kind == input_grab_kind_t::DND)))
+     {
+         grab_surface(nullptr);
+     }

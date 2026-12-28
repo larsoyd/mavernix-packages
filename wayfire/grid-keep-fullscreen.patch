@@ -1,0 +1,17 @@
+diff --git a/plugins/grid/grid.cpp b/plugins/grid/grid.cpp
+index 57c42de5..0a173b1c 100644
+--- a/plugins/grid/grid.cpp
++++ b/plugins/grid/grid.cpp
+@@ -220,6 +220,12 @@ class wayfire_grid : public wf::plugin_interface_t, public wf::per_output_tracke
+     {
+         for (auto& view : ev->output->wset()->get_views(wf::WSET_MAPPED_ONLY))
+         {
++            /* Tiling would end fullscreen. The slot is applied again when the view leaves it */
++            if (view->pending_fullscreen())
++            {
++                continue;
++            }
++
+             auto data = view->get_data_safe<wf_grid_slot_data>();
+ 
+             /* Detect if the view was maximized outside of the grid plugin */

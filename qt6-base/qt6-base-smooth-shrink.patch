@@ -1,0 +1,29 @@
+--- a/src/gui/painting/qpaintengine_raster.cpp
++++ b/src/gui/painting/qpaintengine_raster.cpp
+@@ -2309,6 +2309,26 @@
+                              || targetBounds.height() > 0x7fff
+                              || s->matrix.m11() >= 512
+                              || s->matrix.m22() >= 512;
++        // a device scaled below 1 shrinks every picture made for scale 1, and dropping rows and
++        // columns shows, so such a picture is smoothed into the whole pixels it lands on
++        if (!exceedsPrecision && !s->flags.bilinear && s->matrix.type() == QTransform::TxScale
++            && d->device->devicePixelRatio() < 1) {
++            QRectF tr = qt_mapRect_non_normalizing(r, s->matrix);
++            tr.setCoords(qRound(tr.left()), qRound(tr.top()), qRound(tr.right()), qRound(tr.bottom()));
++            if (tr.width() > 0 && tr.height() > 0
++                && (sr.width() > tr.width() || sr.height() > tr.height())) {
++                QTransform fit = QTransform::fromTranslate(tr.x(), tr.y());
++                fit.scale(tr.width() / sr.width(), tr.height() / sr.height());
++                fit.translate(-sr.x(), -sr.y());
++                d->image_filler_xform.clip = clip;
++                d->image_filler_xform.initTexture(&img, s->intOpacity, QTextureData::Plain, toAlignedRect_positive(sr));
++                if (!d->image_filler_xform.blend)
++                    return;
++                d->image_filler_xform.setupMatrix(fit, 1);
++                fillRect_normalized(tr.toRect(), &d->image_filler_xform, d);
++                return;
++            }
++        }
+         if (!exceedsPrecision && d->canUseFastImageBlending(d->rasterBuffer->compositionMode, img)) {
+             if (s->matrix.type() > QTransform::TxScale) {
+                 SrcOverTransformFunc func = qTransformFunctions[d->rasterBuffer->format][img.format()];

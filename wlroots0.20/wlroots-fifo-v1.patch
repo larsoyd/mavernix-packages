@@ -1,0 +1,934 @@
+From b35bd6ed8b97880498709879c4f679637c8ac6f8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Sergio=20G=C3=B3mez?= <sergio.g.delreal@gmail.com>
+Date: Mon, 1 Dec 2025 17:23:46 -0500
+Subject: [PATCH 1/7] util: add helper to get time in nanoseconds.
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: Sergio Gómez <sergio.g.delreal@gmail.com>
+---
+ include/util/time.h | 5 +++++
+ util/time.c         | 6 ++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/include/util/time.h b/include/util/time.h
+index dd164bf2..fd2bf962 100644
+--- a/include/util/time.h
++++ b/include/util/time.h
+@@ -6,6 +6,11 @@
+ 
+ static const long NSEC_PER_SEC = 1000000000;
+ 
++/**
++ * Get the current time, in nanoseconds.
++ */
++int64_t get_current_time_nsec(void);
++
+ /**
+  * Get the current time, in milliseconds.
+  */
+diff --git a/util/time.c b/util/time.c
+index 1a8f3296..7db0893b 100644
+--- a/util/time.c
++++ b/util/time.c
+@@ -22,6 +22,12 @@ int64_t get_current_time_msec(void) {
+ 	return timespec_to_msec(&now);
+ }
+ 
++int64_t get_current_time_nsec(void) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return timespec_to_nsec(&now);
++}
++
+ void timespec_sub(struct timespec *r, const struct timespec *a,
+ 		const struct timespec *b) {
+ 	r->tv_sec = a->tv_sec - b->tv_sec;
+-- 
+2.56.0
+
+
+From 77d9c06d6172af1de4a2c0a42cef4c5d9c746518 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Sergio=20G=C3=B3mez?= <sergio.g.delreal@gmail.com>
+Date: Wed, 26 Nov 2025 10:55:35 -0500
+Subject: [PATCH 2/7] fifo-v1: new protocol implementation
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Implement fifo-v1 protocol: the capability for clients to explicitly queue wl_surface
+commits.
+
+The design of the wl_surface interface defines a double buffer, which is intended to support only
+(from the point of view of the client) what is sometimes called the 'mailbox' presentation mode:
+each request on a wl_surface operates on an accumulated pending state until a .commit request is
+issued, immediately and atomically replacing the wl_surface's current state. This means that only
+the state related to the latest .commit request will be latched onto.
+
+fifo-v1 is a protocol that aims to support an important use case, namely the FIFO display
+presentation mode, which allows to queue the accumulated pending state until the next latching
+deadline occurs.
+
+Signed-off-by: Sergio Gómez <sergio.g.delreal@gmail.com>
+---
+ include/wlr/types/wlr_fifo_v1.h | 109 ++++++++++
+ protocol/meson.build            |   1 +
+ types/meson.build               |   1 +
+ types/wlr_fifo_v1.c             | 370 ++++++++++++++++++++++++++++++++
+ 4 files changed, 481 insertions(+)
+ create mode 100644 include/wlr/types/wlr_fifo_v1.h
+ create mode 100644 types/wlr_fifo_v1.c
+
+diff --git a/include/wlr/types/wlr_fifo_v1.h b/include/wlr/types/wlr_fifo_v1.h
+new file mode 100644
+index 00000000..76883274
+--- /dev/null
++++ b/include/wlr/types/wlr_fifo_v1.h
+@@ -0,0 +1,109 @@
++/*
++ * This an unstable interface of wlroots. No guarantees are made regarding the
++ * future consistency of this API.
++ */
++#ifndef WLR_USE_UNSTABLE
++#error "Add -DWLR_USE_UNSTABLE to enable unstable wlroots features"
++#endif
++
++#ifndef WLR_TYPES_WLR_FIFO_V1_H
++#define WLR_TYPES_WLR_FIFO_V1_H
++
++#include <wayland-server-core.h>
++
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_scene.h>
++
++struct wlr_fifo_manager_v1_new_fifo_event {
++	struct wlr_fifo_v1 *fifo;
++};
++
++struct wlr_fifo_manager_v1 {
++	struct wl_global *global;
++	struct wl_display *display;
++
++	struct {
++		struct wl_signal new_fifo; // struct wlr_fifo_manager_v1_new_fifo_event
++
++		/**
++		 * Signals that the fifo manager is being destroyed.
++		 */
++		struct wl_signal destroy;
++	} events;
++
++	struct {
++		struct wl_listener display_destroy;
++	} WLR_PRIVATE;
++};
++
++struct wlr_fifo_v1_state {
++	/*
++	 * This field is used to set the fifo barrier on the surface.
++	 * Set when the client makes a .set_barrier request. */
++	bool set_barrier;
++	/*
++	 * This field is used to lock a commit until the fifo barrier on the surface is cleared.
++	 * Set when the client makes a .wait_barrier request. */
++	bool wait_barrier;
++};
++
++struct wlr_fifo_v1 {
++	struct wlr_fifo_manager_v1 *manager;
++
++	struct wl_resource *resource;
++	struct wlr_addon addon;
++
++	struct wlr_surface *surface;
++	struct wlr_output *output;
++
++	// list of commit requests waiting on the fifo barrier
++	struct wl_list commits; // fifo_commit.link
++
++	// per-commit state used with the wlr_surface_synced mechanism
++	struct wlr_fifo_v1_state current, pending;
++
++	// per-wlr_fifo_v1 instance state
++	bool barrier_set;
++	uint64_t last_output_present_nsec;
++	bool surface_occluded_source_armed;
++
++	struct {
++		/**
++		 * Signals that the fifo object is being destroyed.
++		 */
++		struct wl_signal destroy;
++	} events;
++
++	struct {
++		struct wl_listener surface_client_commit;
++		struct wl_listener surface_commit;
++		struct wl_listener output_present;
++		struct wl_listener output_destroy;
++		struct wl_listener fifo_manager_destroy;
++
++		// used to advance the queue when the surface is occluded
++		struct wl_event_source *surface_occluded_source;
++
++		struct wlr_surface_synced synced;
++	} WLR_PRIVATE;
++
++	struct wl_list link; // wlr_scene.fifo_surfaces
++};
++
++/**
++ * Create the wp_fifo_manager_v1_interface global, which can be used by clients to
++ * queue commits on a wl_surface for presentation.
++ */
++struct wlr_fifo_manager_v1 *wlr_fifo_manager_v1_create(struct wl_display *display,
++	uint32_t version);
++
++/**
++ * Used to set the output to which the fifo will be applied.
++ * If output is NULL, the fifo will be unset for a previously set output.
++ * Returns true on success, false on failure.
++ */
++void wlr_fifo_v1_set_output(struct wlr_fifo_v1 *fifo, struct wlr_output *output);
++
++struct wlr_fifo_v1 *wlr_fifo_v1_try_from_wlr_surface(struct wlr_surface *surface);
++
++#endif
+diff --git a/protocol/meson.build b/protocol/meson.build
+index 30aeb68c..eb8ca605 100644
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -37,6 +37,7 @@ protocols = {
+ 	'ext-session-lock-v1': wl_protocol_dir / 'staging/ext-session-lock/ext-session-lock-v1.xml',
+ 	'ext-data-control-v1': wl_protocol_dir / 'staging/ext-data-control/ext-data-control-v1.xml',
+ 	'ext-workspace-v1': wl_protocol_dir / 'staging/ext-workspace/ext-workspace-v1.xml',
++	'fifo-v1': wl_protocol_dir / 'staging/fifo/fifo-v1.xml',
+ 	'fractional-scale-v1': wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml',
+ 	'linux-drm-syncobj-v1': wl_protocol_dir / 'staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml',
+ 	'security-context-v1': wl_protocol_dir / 'staging/security-context/security-context-v1.xml',
+diff --git a/types/meson.build b/types/meson.build
+index 26958f04..bd29ac42 100644
+--- a/types/meson.build
++++ b/types/meson.build
+@@ -77,6 +77,7 @@ wlr_files += files(
+ 	'wlr_presentation_time.c',
+ 	'wlr_primary_selection_v1.c',
+ 	'wlr_primary_selection.c',
++	'wlr_fifo_v1.c',
+ 	'wlr_region.c',
+ 	'wlr_relative_pointer_v1.c',
+ 	'wlr_screencopy_v1.c',
+diff --git a/types/wlr_fifo_v1.c b/types/wlr_fifo_v1.c
+new file mode 100644
+index 00000000..273889e2
+--- /dev/null
++++ b/types/wlr_fifo_v1.c
+@@ -0,0 +1,370 @@
++#include <assert.h>
++#include <stdlib.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_output.h>
++#include <wlr/types/wlr_fifo_v1.h>
++#include <wlr/util/log.h>
++#include "fifo-v1-protocol.h"
++#include "util/time.h"
++
++#define FIFO_MANAGER_VERSION 1
++
++struct fifo_commit {
++	struct wlr_fifo_v1 *fifo;
++	struct wl_list link; // wlr_fifo_v1.fifo_commits
++	bool barrier_pending;
++	uint32_t seq;
++};
++
++static void surface_synced_move_state(void *_dst, void *_src) {
++	struct wlr_fifo_v1_state *dst = _dst, *src = _src;
++	dst->set_barrier = src->set_barrier;
++	dst->wait_barrier = src->wait_barrier;
++	src->wait_barrier = false;
++	src->set_barrier = false;
++}
++
++static const struct wlr_surface_synced_impl surface_synced_impl = {
++	.state_size = sizeof(struct wlr_fifo_v1_state),
++	.move_state = surface_synced_move_state,
++};
++
++static void commit_destroy(struct fifo_commit *commit) {
++	wl_list_remove(&commit->link);
++	wlr_surface_unlock_cached(commit->fifo->surface, commit->seq);
++	free(commit);
++}
++
++static void fifo_signal_barrier(struct wlr_fifo_v1 *fifo) {
++	// dequeue and unlock commits until we find one with a .set_barrier request,
++	// in which case leave the barrier condition set.
++	struct fifo_commit *commit, *tmp;
++	bool barrier_pending = false;
++	wl_list_for_each_safe(commit, tmp, &fifo->commits, link) {
++		barrier_pending = commit->barrier_pending;
++		commit_destroy(commit);
++		if (barrier_pending) {
++			break;
++		}
++	}
++
++	if (!barrier_pending) {
++		fifo->barrier_set = false;
++	}
++}
++
++static void fifo_reset(struct wlr_fifo_v1 *fifo) {
++	if (fifo->output) {
++		fifo->output_present.notify = NULL;
++		wl_list_remove(&fifo->output_present.link);
++		fifo->output_destroy.notify = NULL;
++		wl_list_remove(&fifo->output_destroy.link);
++	}
++	fifo->output = NULL;
++	fifo->surface_occluded_source_armed = false;
++	wl_event_source_timer_update(fifo->surface_occluded_source, 0);
++	fifo->last_output_present_nsec = 0;
++}
++
++static void fifo_handle_output_destroy(struct wl_listener *listener, void *data) {
++	struct wlr_fifo_v1 *fifo =
++		wl_container_of(listener, fifo, output_destroy);
++	wlr_fifo_v1_set_output(fifo, NULL);
++}
++
++static int handle_timer(void *data) {
++	struct wlr_fifo_v1 *fifo = data;
++	if (fifo->barrier_set) {
++		fifo_signal_barrier(fifo);
++	}
++	wl_event_source_timer_update(fifo->surface_occluded_source, 25);
++	return 0;
++}
++
++static void fifo_handle_output_present(struct wl_listener *listener, void *data) {
++	struct wlr_fifo_v1 *fifo =
++		wl_container_of(listener, fifo, output_present);
++	struct wlr_output_event_present *event = data;
++
++	if (fifo->surface_occluded_source_armed) {
++		return;
++	}
++
++	// We use the output.present event to advance the queue.
++	if (fifo->barrier_set) {
++		fifo_signal_barrier(fifo);
++	}
++	fifo->last_output_present_nsec = timespec_to_nsec(&event->when);
++}
++
++static void fifo_handle_commit(struct wl_listener *listener, void *data) {
++	struct wlr_fifo_v1 *fifo =
++		wl_container_of(listener, fifo, surface_commit);
++	if (fifo->current.set_barrier) {
++		fifo->barrier_set = true;
++	}
++}
++
++static bool should_queue_commit(struct wlr_fifo_v1 *fifo) {
++	return fifo->pending.wait_barrier && fifo->barrier_set;
++}
++
++static void fifo_handle_client_commit(struct wl_listener *listener, void *data) {
++	struct wlr_fifo_v1 *fifo =
++		wl_container_of(listener, fifo, surface_client_commit);
++
++	if (!fifo->surface || !should_queue_commit(fifo)) {
++		return;
++	}
++
++	struct fifo_commit *commit = calloc(1, sizeof(*commit));
++	if (!commit) {
++		wl_client_post_no_memory(wl_resource_get_client(fifo->resource));
++		return;
++	}
++	commit->fifo = fifo;
++
++	// If the commit, in addition to a .wait_barrier request, has a .set_barrier one,
++	// mark it so that we can set again the barrier when dequeing the commit.
++	if (fifo->pending.set_barrier) {
++		commit->barrier_pending = true;
++	}
++	commit->seq = wlr_surface_lock_pending(fifo->surface);
++	wl_list_insert(fifo->commits.prev, &commit->link);
++}
++
++static const struct wp_fifo_v1_interface fifo_implementation;
++static struct wlr_fifo_v1 *fifo_v1_from_resource(struct wl_resource *resource) {
++	assert(wl_resource_instance_of(resource, &wp_fifo_v1_interface,
++		&fifo_implementation));
++	return wl_resource_get_user_data(resource);
++}
++
++static void fifo_handle_wait_barrier(struct wl_client *client,
++		struct wl_resource *resource) {
++	struct wlr_fifo_v1 *fifo =
++		fifo_v1_from_resource(resource);
++	if (!fifo->surface) {
++		wl_resource_post_error(resource,
++			WP_FIFO_V1_ERROR_SURFACE_DESTROYED,
++			"the associated surface no longer exists");
++		return;
++	}
++	fifo->pending.wait_barrier = true;
++}
++
++static void fifo_handle_set_barrier(struct wl_client *client,
++		struct wl_resource *resource) {
++	struct wlr_fifo_v1 *fifo =
++		fifo_v1_from_resource(resource);
++	if (!fifo->surface) {
++		wl_resource_post_error(resource,
++			WP_FIFO_V1_ERROR_SURFACE_DESTROYED,
++			"the associated surface no longer exists");
++		return;
++	}
++	fifo->pending.set_barrier = true;
++}
++
++static void fifo_destroy(struct wlr_fifo_v1 *fifo) {
++	if (!fifo) {
++		return;
++	}
++	struct fifo_commit *commit, *tmp;
++	wl_list_for_each_safe(commit, tmp, &fifo->commits, link) {
++		commit_destroy(commit);
++	}
++	wlr_surface_synced_finish(&fifo->synced);
++	wl_signal_emit_mutable(&fifo->events.destroy, NULL);
++	fifo_reset(fifo);
++	wl_event_source_remove(fifo->surface_occluded_source);
++	wlr_addon_finish(&fifo->addon);
++	wl_list_remove(&fifo->surface_client_commit.link);
++	wl_list_remove(&fifo->surface_commit.link);
++	wl_resource_set_user_data(fifo->resource, NULL);
++	free(fifo);
++}
++
++static void fifo_handle_resource_destroy(struct wl_resource *resource) {
++	struct wlr_fifo_v1 *fifo = fifo_v1_from_resource(resource);
++	fifo_destroy(fifo);
++}
++
++static void fifo_handle_destroy(struct wl_client *client,
++		struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static void surface_fifo_addon_handle_destroy(struct wlr_addon *addon) {
++	struct wlr_fifo_v1 *fifo = wl_container_of(addon, fifo, addon);
++	fifo_destroy(fifo);
++}
++
++static const struct wlr_addon_interface surface_fifo_addon_impl = {
++	.name = "wp_fifo_v1",
++	.destroy = surface_fifo_addon_handle_destroy,
++};
++
++struct wlr_fifo_v1 *wlr_fifo_v1_try_from_wlr_surface(struct wlr_surface *surface) {
++	struct wlr_addon *addon =
++		wlr_addon_find(&surface->addons, NULL, &surface_fifo_addon_impl);
++	if (addon == NULL) {
++		return NULL;
++	}
++	struct wlr_fifo_v1 *fifo = wl_container_of(addon, fifo, addon);
++	return fifo;
++}
++
++static const struct wp_fifo_v1_interface fifo_implementation = {
++	.destroy = fifo_handle_destroy,
++	.set_barrier = fifo_handle_set_barrier,
++	.wait_barrier = fifo_handle_wait_barrier
++};
++
++static const struct wp_fifo_manager_v1_interface fifo_manager_impl;
++static struct wlr_fifo_manager_v1 *fifo_manager_v1_from_resource(struct wl_resource *resource) {
++	assert(wl_resource_instance_of(resource, &wp_fifo_manager_v1_interface,
++		&fifo_manager_impl));
++	return wl_resource_get_user_data(resource);
++}
++
++static void fifo_manager_handle_get_fifo(struct wl_client *wl_client, struct wl_resource *manager_resource,
++		uint32_t id, struct wl_resource *surface_resource) {
++	struct wlr_surface *surface = wlr_surface_from_resource(surface_resource);
++	if (wlr_fifo_v1_try_from_wlr_surface(surface) != NULL) {
++		wl_resource_post_error(manager_resource,
++			WP_FIFO_MANAGER_V1_ERROR_ALREADY_EXISTS,
++			"A wp_fifo_v1 object already exists for this surface");
++		return;
++	}
++
++	struct wlr_fifo_v1 *fifo = calloc(1, sizeof(*fifo));
++	if (!fifo) {
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	fifo->surface = surface;
++	struct wlr_fifo_manager_v1 *fifo_manager =
++		fifo_manager_v1_from_resource(manager_resource);
++	fifo->manager = fifo_manager;
++	fifo_manager->display = wl_client_get_display(wl_client);
++
++	if (!wlr_surface_synced_init(&fifo->synced, surface,
++			&surface_synced_impl, &fifo->pending, &fifo->current)) {
++		free(fifo);
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++
++	fifo->resource = wl_resource_create(wl_client, &wp_fifo_v1_interface,
++		wl_resource_get_version(manager_resource), id);
++	if (fifo->resource == NULL) {
++		wlr_surface_synced_finish(&fifo->synced);
++		free(fifo);
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	wl_resource_set_implementation(fifo->resource, &fifo_implementation, fifo,
++		fifo_handle_resource_destroy);
++
++	wl_list_init(&fifo->commits);
++	wl_signal_init(&fifo->events.destroy);
++
++	fifo->surface_client_commit.notify = fifo_handle_client_commit;
++	wl_signal_add(&surface->events.client_commit, &fifo->surface_client_commit);
++	fifo->surface_commit.notify = fifo_handle_commit;
++	wl_signal_add(&surface->events.commit, &fifo->surface_commit);
++
++	wlr_addon_init(&fifo->addon, &surface->addons, NULL, &surface_fifo_addon_impl);
++
++	// If the surface is occluded, and there is no other surface updating the output's contents,
++	// then we won't receive any output events. For this case, we introduce a timer ticking at
++	// a heuristically defined value (40hz) so that we can advance the queue.
++	//
++	// The timer is armed only when the surface is occluded, and re-armed when it expires.
++	fifo->surface_occluded_source =
++		wl_event_loop_add_timer(wl_display_get_event_loop(fifo->manager->display),
++			handle_timer, fifo);
++	if (!fifo->surface_occluded_source) {
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	wlr_fifo_v1_set_output(fifo, NULL);
++
++	wl_signal_emit_mutable(&fifo->manager->events.new_fifo,
++		&(struct wlr_fifo_manager_v1_new_fifo_event){.fifo = fifo});
++}
++
++static void fifo_manager_handle_destroy(struct wl_client *wl_client, struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static const struct wp_fifo_manager_v1_interface fifo_manager_impl = {
++	.get_fifo = fifo_manager_handle_get_fifo,
++	.destroy = fifo_manager_handle_destroy,
++};
++
++static void fifo_manager_bind(struct wl_client *wl_client, void *data, uint32_t version,
++		uint32_t id) {
++	struct wlr_fifo_manager_v1 *fifo_manager = data;
++	struct wl_resource *resource =
++		wl_resource_create(wl_client, &wp_fifo_manager_v1_interface, version, id);
++	if (!resource) {
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	wl_resource_set_implementation(resource, &fifo_manager_impl, fifo_manager, NULL);
++}
++
++static void fifo_manager_handle_display_destroy(struct wl_listener *listener, void *data) {
++	struct wlr_fifo_manager_v1 *fifo_manager =
++		wl_container_of(listener, fifo_manager, display_destroy);
++	wl_signal_emit_mutable(&fifo_manager->events.destroy, NULL);
++	wl_list_remove(&fifo_manager->display_destroy.link);
++	wl_global_destroy(fifo_manager->global);
++	free(fifo_manager);
++}
++
++struct wlr_fifo_manager_v1 *wlr_fifo_manager_v1_create(struct wl_display *display, uint32_t version) {
++	assert(version <= FIFO_MANAGER_VERSION);
++
++	struct wlr_fifo_manager_v1 *fifo_manager = calloc(1, sizeof(*fifo_manager));
++	if (!fifo_manager) {
++		return NULL;
++	}
++
++	fifo_manager->global = wl_global_create(display, &wp_fifo_manager_v1_interface,
++		version, fifo_manager, fifo_manager_bind);
++	if (!fifo_manager->global) {
++		free(fifo_manager);
++		return NULL;
++	}
++
++	wl_signal_init(&fifo_manager->events.destroy);
++	wl_signal_init(&fifo_manager->events.new_fifo);
++
++	fifo_manager->display_destroy.notify = fifo_manager_handle_display_destroy;
++	wl_display_add_destroy_listener(display, &fifo_manager->display_destroy);
++
++	return fifo_manager;
++}
++
++void wlr_fifo_v1_set_output(struct wlr_fifo_v1 *fifo, struct wlr_output *output) {
++	fifo_reset(fifo);
++
++	if (!output) {
++		// Here we arm the timer for the first time.
++		// When it expires, it might be re-armed at handle_timer().
++		if (!fifo->surface_occluded_source_armed) {
++			wl_event_source_timer_update(fifo->surface_occluded_source, 25);
++			fifo->surface_occluded_source_armed = true;
++		}
++		return;
++	}
++
++	fifo->output = output;
++	fifo->output_present.notify = fifo_handle_output_present;
++	wl_signal_add(&fifo->output->events.present, &fifo->output_present);
++	fifo->output_destroy.notify = fifo_handle_output_destroy;
++	wl_signal_add(&fifo->output->events.destroy, &fifo->output_destroy);
++}
+-- 
+2.56.0
+
+
+From 8e96bd99d4acedb46cf2e22cdb57180d1c4051a3 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Wed, 4 Nov 2026 10:11:55 +0100
+Subject: [PATCH 3/7] fifo-v1: drop unused wlr_scene include from the public
+ header
+
+---
+ include/wlr/types/wlr_fifo_v1.h | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/include/wlr/types/wlr_fifo_v1.h b/include/wlr/types/wlr_fifo_v1.h
+index 76883274..ea84b1b1 100644
+--- a/include/wlr/types/wlr_fifo_v1.h
++++ b/include/wlr/types/wlr_fifo_v1.h
+@@ -12,7 +12,6 @@
+ #include <wayland-server-core.h>
+ 
+ #include <wlr/types/wlr_compositor.h>
+-#include <wlr/types/wlr_scene.h>
+ 
+ struct wlr_fifo_manager_v1_new_fifo_event {
+ 	struct wlr_fifo_v1 *fifo;
+-- 
+2.56.0
+
+
+From b6db057cf354514d4e675f2ba5e9f5a55ed107a2 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Wed, 4 Nov 2026 10:11:55 +0100
+Subject: [PATCH 4/7] fifo-v1: report surface_destroyed instead of
+ dereferencing a freed fifo
+
+---
+ types/wlr_fifo_v1.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/types/wlr_fifo_v1.c b/types/wlr_fifo_v1.c
+index 273889e2..0d2e5a7f 100644
+--- a/types/wlr_fifo_v1.c
++++ b/types/wlr_fifo_v1.c
+@@ -144,7 +144,7 @@ static void fifo_handle_wait_barrier(struct wl_client *client,
+ 		struct wl_resource *resource) {
+ 	struct wlr_fifo_v1 *fifo =
+ 		fifo_v1_from_resource(resource);
+-	if (!fifo->surface) {
++	if (fifo == NULL) {
+ 		wl_resource_post_error(resource,
+ 			WP_FIFO_V1_ERROR_SURFACE_DESTROYED,
+ 			"the associated surface no longer exists");
+@@ -157,7 +157,7 @@ static void fifo_handle_set_barrier(struct wl_client *client,
+ 		struct wl_resource *resource) {
+ 	struct wlr_fifo_v1 *fifo =
+ 		fifo_v1_from_resource(resource);
+-	if (!fifo->surface) {
++	if (fifo == NULL) {
+ 		wl_resource_post_error(resource,
+ 			WP_FIFO_V1_ERROR_SURFACE_DESTROYED,
+ 			"the associated surface no longer exists");
+-- 
+2.56.0
+
+
+From ba4ebce27a926a1719a5ae8184ff4ecc3dfa95dd Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Wed, 4 Nov 2026 10:11:55 +0100
+Subject: [PATCH 5/7] fifo-v1: ignore wait_barrier on synchronized subsurfaces
+
+---
+ types/wlr_fifo_v1.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/types/wlr_fifo_v1.c b/types/wlr_fifo_v1.c
+index 0d2e5a7f..a7e3714a 100644
+--- a/types/wlr_fifo_v1.c
++++ b/types/wlr_fifo_v1.c
+@@ -2,6 +2,7 @@
+ #include <stdlib.h>
+ #include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_output.h>
++#include <wlr/types/wlr_subcompositor.h>
+ #include <wlr/types/wlr_fifo_v1.h>
+ #include <wlr/util/log.h>
+ #include "fifo-v1-protocol.h"
+@@ -105,8 +106,21 @@ static void fifo_handle_commit(struct wl_listener *listener, void *data) {
+ 	}
+ }
+ 
++// the protocol requires wait_barrier to be ignored on synchronized subsurfaces
++static bool surface_is_synchronized(struct wlr_surface *surface) {
++	struct wlr_subsurface *sub = wlr_subsurface_try_from_wlr_surface(surface);
++	while (sub != NULL) {
++		if (sub->synchronized) {
++			return true;
++		}
++		sub = wlr_subsurface_try_from_wlr_surface(sub->parent);
++	}
++	return false;
++}
++
+ static bool should_queue_commit(struct wlr_fifo_v1 *fifo) {
+-	return fifo->pending.wait_barrier && fifo->barrier_set;
++	return fifo->pending.wait_barrier && fifo->barrier_set &&
++		!surface_is_synchronized(fifo->surface);
+ }
+ 
+ static void fifo_handle_client_commit(struct wl_listener *listener, void *data) {
+-- 
+2.56.0
+
+
+From bec1b07f04a37309536026d0292ffd3d97d0c75c Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Wed, 4 Nov 2026 10:11:56 +0100
+Subject: [PATCH 6/7] fifo-v1: clear a barrier by deadline when no present
+ arrives
+
+---
+ include/wlr/types/wlr_fifo_v1.h |  3 +--
+ types/wlr_fifo_v1.c             | 40 ++++++++++++++++-----------------
+ 2 files changed, 21 insertions(+), 22 deletions(-)
+
+diff --git a/include/wlr/types/wlr_fifo_v1.h b/include/wlr/types/wlr_fifo_v1.h
+index ea84b1b1..e799b05e 100644
+--- a/include/wlr/types/wlr_fifo_v1.h
++++ b/include/wlr/types/wlr_fifo_v1.h
+@@ -64,7 +64,6 @@ struct wlr_fifo_v1 {
+ 	// per-wlr_fifo_v1 instance state
+ 	bool barrier_set;
+ 	uint64_t last_output_present_nsec;
+-	bool surface_occluded_source_armed;
+ 
+ 	struct {
+ 		/**
+@@ -80,7 +79,7 @@ struct wlr_fifo_v1 {
+ 		struct wl_listener output_destroy;
+ 		struct wl_listener fifo_manager_destroy;
+ 
+-		// used to advance the queue when the surface is occluded
++		// clears the barrier when no present comes in time
+ 		struct wl_event_source *surface_occluded_source;
+ 
+ 		struct wlr_surface_synced synced;
+diff --git a/types/wlr_fifo_v1.c b/types/wlr_fifo_v1.c
+index a7e3714a..c10b8c9b 100644
+--- a/types/wlr_fifo_v1.c
++++ b/types/wlr_fifo_v1.c
+@@ -54,6 +54,20 @@ static void fifo_signal_barrier(struct wlr_fifo_v1 *fifo) {
+ 	}
+ }
+ 
++// A set barrier is cleared by the next present of the output, or by this deadline when no
++// present comes: no output, an output that is off, or one that is not repainting.
++static void fifo_arm_deadline(struct wlr_fifo_v1 *fifo) {
++	int ms = 0;
++	if (fifo->barrier_set) {
++		ms = 25;
++		if (fifo->output != NULL && fifo->output->refresh > 0) {
++			int three_refreshes = 3 * 1000000 / fifo->output->refresh + 1;
++			ms = three_refreshes > ms ? three_refreshes : ms;
++		}
++	}
++	wl_event_source_timer_update(fifo->surface_occluded_source, ms);
++}
++
+ static void fifo_reset(struct wlr_fifo_v1 *fifo) {
+ 	if (fifo->output) {
+ 		fifo->output_present.notify = NULL;
+@@ -62,8 +76,6 @@ static void fifo_reset(struct wlr_fifo_v1 *fifo) {
+ 		wl_list_remove(&fifo->output_destroy.link);
+ 	}
+ 	fifo->output = NULL;
+-	fifo->surface_occluded_source_armed = false;
+-	wl_event_source_timer_update(fifo->surface_occluded_source, 0);
+ 	fifo->last_output_present_nsec = 0;
+ }
+ 
+@@ -78,7 +90,7 @@ static int handle_timer(void *data) {
+ 	if (fifo->barrier_set) {
+ 		fifo_signal_barrier(fifo);
+ 	}
+-	wl_event_source_timer_update(fifo->surface_occluded_source, 25);
++	fifo_arm_deadline(fifo);
+ 	return 0;
+ }
+ 
+@@ -87,22 +99,20 @@ static void fifo_handle_output_present(struct wl_listener *listener, void *data)
+ 		wl_container_of(listener, fifo, output_present);
+ 	struct wlr_output_event_present *event = data;
+ 
+-	if (fifo->surface_occluded_source_armed) {
+-		return;
+-	}
+-
+ 	// We use the output.present event to advance the queue.
+ 	if (fifo->barrier_set) {
+ 		fifo_signal_barrier(fifo);
+ 	}
+ 	fifo->last_output_present_nsec = timespec_to_nsec(&event->when);
++	fifo_arm_deadline(fifo);
+ }
+ 
+ static void fifo_handle_commit(struct wl_listener *listener, void *data) {
+ 	struct wlr_fifo_v1 *fifo =
+ 		wl_container_of(listener, fifo, surface_commit);
+-	if (fifo->current.set_barrier) {
++	if (fifo->current.set_barrier && !fifo->barrier_set) {
+ 		fifo->barrier_set = true;
++		fifo_arm_deadline(fifo);
+ 	}
+ }
+ 
+@@ -291,11 +301,6 @@ static void fifo_manager_handle_get_fifo(struct wl_client *wl_client, struct wl_
+ 
+ 	wlr_addon_init(&fifo->addon, &surface->addons, NULL, &surface_fifo_addon_impl);
+ 
+-	// If the surface is occluded, and there is no other surface updating the output's contents,
+-	// then we won't receive any output events. For this case, we introduce a timer ticking at
+-	// a heuristically defined value (40hz) so that we can advance the queue.
+-	//
+-	// The timer is armed only when the surface is occluded, and re-armed when it expires.
+ 	fifo->surface_occluded_source =
+ 		wl_event_loop_add_timer(wl_display_get_event_loop(fifo->manager->display),
+ 			handle_timer, fifo);
+@@ -365,14 +370,8 @@ struct wlr_fifo_manager_v1 *wlr_fifo_manager_v1_create(struct wl_display *displa
+ 
+ void wlr_fifo_v1_set_output(struct wlr_fifo_v1 *fifo, struct wlr_output *output) {
+ 	fifo_reset(fifo);
+-
++	fifo_arm_deadline(fifo);
+ 	if (!output) {
+-		// Here we arm the timer for the first time.
+-		// When it expires, it might be re-armed at handle_timer().
+-		if (!fifo->surface_occluded_source_armed) {
+-			wl_event_source_timer_update(fifo->surface_occluded_source, 25);
+-			fifo->surface_occluded_source_armed = true;
+-		}
+ 		return;
+ 	}
+ 
+@@ -381,4 +380,5 @@ void wlr_fifo_v1_set_output(struct wlr_fifo_v1 *fifo, struct wlr_output *output)
+ 	wl_signal_add(&fifo->output->events.present, &fifo->output_present);
+ 	fifo->output_destroy.notify = fifo_handle_output_destroy;
+ 	wl_signal_add(&fifo->output->events.destroy, &fifo->output_destroy);
++	fifo_arm_deadline(fifo);
+ }
+-- 
+2.56.0
+
+
+From fab320776601e7a953d187806e5167d80592a7b2 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Wed, 4 Nov 2026 10:11:56 +0100
+Subject: [PATCH 7/7] fifo-v1: keep fifo order for updates still held on fences
+
+---
+ include/wlr/types/wlr_fifo_v1.h |  3 +++
+ types/wlr_fifo_v1.c             | 24 +++++++++++++++++++-----
+ 2 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/include/wlr/types/wlr_fifo_v1.h b/include/wlr/types/wlr_fifo_v1.h
+index e799b05e..dbd24595 100644
+--- a/include/wlr/types/wlr_fifo_v1.h
++++ b/include/wlr/types/wlr_fifo_v1.h
+@@ -83,6 +83,9 @@ struct wlr_fifo_v1 {
+ 		struct wl_event_source *surface_occluded_source;
+ 
+ 		struct wlr_surface_synced synced;
++
++		// committed updates with set_barrier that have not been applied yet
++		uint32_t unapplied_barriers;
+ 	} WLR_PRIVATE;
+ 
+ 	struct wl_list link; // wlr_scene.fifo_surfaces
+diff --git a/types/wlr_fifo_v1.c b/types/wlr_fifo_v1.c
+index c10b8c9b..dbeb8305 100644
+--- a/types/wlr_fifo_v1.c
++++ b/types/wlr_fifo_v1.c
+@@ -54,8 +54,7 @@ static void fifo_signal_barrier(struct wlr_fifo_v1 *fifo) {
+ 	}
+ }
+ 
+-// A set barrier is cleared by the next present of the output, or by this deadline when no
+-// present comes: no output, an output that is off, or one that is not repainting.
++// clears a set barrier when no present comes, as with no output or a screen that is off
+ static void fifo_arm_deadline(struct wlr_fifo_v1 *fifo) {
+ 	int ms = 0;
+ 	if (fifo->barrier_set) {
+@@ -110,7 +109,13 @@ static void fifo_handle_output_present(struct wl_listener *listener, void *data)
+ static void fifo_handle_commit(struct wl_listener *listener, void *data) {
+ 	struct wlr_fifo_v1 *fifo =
+ 		wl_container_of(listener, fifo, surface_commit);
+-	if (fifo->current.set_barrier && !fifo->barrier_set) {
++	if (!fifo->current.set_barrier) {
++		return;
++	}
++	if (fifo->unapplied_barriers > 0) {
++		fifo->unapplied_barriers--;
++	}
++	if (!fifo->barrier_set) {
+ 		fifo->barrier_set = true;
+ 		fifo_arm_deadline(fifo);
+ 	}
+@@ -128,8 +133,10 @@ static bool surface_is_synchronized(struct wlr_surface *surface) {
+ 	return false;
+ }
+ 
++// a held update that sets a barrier, waiting on a fence for example, applies first
+ static bool should_queue_commit(struct wlr_fifo_v1 *fifo) {
+-	return fifo->pending.wait_barrier && fifo->barrier_set &&
++	return fifo->pending.wait_barrier &&
++		(fifo->barrier_set || fifo->unapplied_barriers > 0) &&
+ 		!surface_is_synchronized(fifo->surface);
+ }
+ 
+@@ -137,7 +144,14 @@ static void fifo_handle_client_commit(struct wl_listener *listener, void *data)
+ 	struct wlr_fifo_v1 *fifo =
+ 		wl_container_of(listener, fifo, surface_client_commit);
+ 
+-	if (!fifo->surface || !should_queue_commit(fifo)) {
++	if (!fifo->surface) {
++		return;
++	}
++	bool queue = should_queue_commit(fifo);
++	if (fifo->pending.set_barrier) {
++		fifo->unapplied_barriers++;
++	}
++	if (!queue) {
+ 		return;
+ 	}
+ 
+-- 
+2.56.0
+

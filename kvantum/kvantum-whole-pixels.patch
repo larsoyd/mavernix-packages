@@ -1,0 +1,112 @@
+--- a/Kvantum/style/rendering.cpp
++++ b/Kvantum/style/rendering.cpp
+@@ -41,6 +41,74 @@
+   painter->drawPixmap(bounds,pixmap,pixmap.rect());
+ }
+ 
++/* The frame whose parts are being drawn. Between whole scales each part is placed
++   in whole device pixels at its distance from the frame's nearer edge, so that
++   opposite sides come out equally thick wherever the frame lies. */
++static thread_local QRect frameBox;
++
++struct FrameBox
++{
++  explicit FrameBox(const QRect &box) : old(frameBox) { frameBox = box; }
++  ~FrameBox() { frameBox = old; }
++  const QRect old;
++};
++
++static inline int wholePixelEdge(int edge, int near, int far, qreal scale, qreal offset)
++{
++  if (qAbs(edge - near) <= qAbs(far - edge))
++    return qRound(near*scale + offset) + qRound((edge - near)*scale);
++  return qRound(far*scale + offset) - qRound((far - edge)*scale);
++}
++
++static inline QRect wholePixelRect(const QRect &bounds, const QTransform &device)
++{
++  const QRect frame = frameBox.isValid() ? frameBox : bounds;
++  const int fx0 = frame.x(), fx1 = frame.x() + frame.width();
++  const int fy0 = frame.y(), fy1 = frame.y() + frame.height();
++  const int x0 = wholePixelEdge(bounds.x(), fx0, fx1, device.m11(), device.dx());
++  const int x1 = wholePixelEdge(bounds.x() + bounds.width(), fx0, fx1, device.m11(), device.dx());
++  const int y0 = wholePixelEdge(bounds.y(), fy0, fy1, device.m22(), device.dy());
++  const int y1 = wholePixelEdge(bounds.y() + bounds.height(), fy0, fy1, device.m22(), device.dy());
++  return QRect(x0, y0, x1 - x0, y1 - y0);
++}
++
++/* A part squeezed below twice its own size is drawn larger first and averaged down:
++   a theme's pictures are often twice their size, and sampling them thinly drops lines. */
++static inline int oversampling(qreal own, int target)
++{
++  if (own <= 0 || target >= 2*own)
++    return 1;
++  return qBound(1, qCeil(2*own/target), 4);
++}
++
++/* Draws an element into whole device pixels: the picture is made in the size of its
++   place on the device and laid down pixel for pixel, with no resampling at its edges. */
++static inline void drawOnWholePixels(QSvgRenderer *renderer, QPainter *painter,
++                                     const QRect &bounds, const QString &element,
++                                     const QTransform &device)
++{
++  const QRect target = wholePixelRect(bounds, device);
++  if (target.isEmpty())
++    return;
++  const QSizeF own = renderer->boundsOnElement(element).size();
++  const QSize drawn(target.width()*oversampling(own.width(), target.width()),
++                    target.height()*oversampling(own.height(), target.height()));
++  QImage image(drawn, QImage::Format_ARGB32_Premultiplied);
++  image.fill(Qt::transparent);
++  QPainter p;
++  p.begin(&image);
++  renderer->render(&p, element, QRectF(QPointF(0,0), QSizeF(drawn)));
++  p.end();
++  if (drawn != target.size())
++    image = image.scaled(target.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
++  image.setDevicePixelRatio(device.m11());
++  painter->save();
++  painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
++  painter->setRenderHint(QPainter::Antialiasing, false);
++  painter->drawImage(device.inverted().map(QPointF(target.topLeft())), image);
++  painter->restore();
++}
++
+ bool Style::renderElement(QPainter *painter,
+                           const QString &element,
+                           const QRect &bounds,
+@@ -82,6 +150,18 @@
+ 
+   qreal pixelRatio = painter->device() ? painter->device()->devicePixelRatioF()
+                                        : qApp->devicePixelRatio();
++  /* when the way to the device is one scale between whole steps, also below 1,
++     an element that is not tiled goes on whole device pixels */
++  const QTransform device = painter->deviceTransform();
++  const bool untiled = hsize < 0 ? renderer->elementExists(_element+"-pattern")
++                                 : (hsize == 0 && vsize <= 0);
++  if (untiled && device.type() <= QTransform::TxScale
++      && device.m11() > 0 && qFuzzyCompare(device.m11(), device.m22())
++      && !qFuzzyCompare(device.m11(), static_cast<qreal>(qRound(device.m11()))))
++  {
++    drawOnWholePixels(renderer,painter,bounds,_element,device);
++    return true;
++  }
+   pixelRatio = qMax(pixelRatio, static_cast<qreal>(1));
+   if (static_cast<qreal>(qRound(pixelRatio)) != pixelRatio)
+   { // in this special case, we prevent one-pixel gaps between rectangles as far as possible
+@@ -225,6 +305,7 @@
+ {
+   if (!bounds.isValid() || !fspec.hasFrame || painter->opacity() == 0)
+     return;
++  const FrameBox box(bounds);
+ 
+   int x0,y0,x1,y1,w,h;
+   bounds.getRect(&x0,&y0,&w,&h);
+@@ -780,6 +861,7 @@
+ {
+   if (!bounds.isValid() || !ispec.hasInterior || painter->opacity() == 0)
+     return false;
++  const FrameBox box(bounds);
+ 
+   int w = bounds.width(); int h = bounds.height();
+   if (/*!isLibreoffice_ &&*/ fspec.expansion > 0 && !ispec.element.isEmpty())

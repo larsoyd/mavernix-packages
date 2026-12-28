@@ -1,0 +1,15 @@
+--- a/src/corelib/kernel/qeventdispatcher_glib.cpp
++++ b/src/corelib/kernel/qeventdispatcher_glib.cpp
+@@ -56,6 +56,12 @@
+                      p->pollfd.fd, t[p->socketNotifier->type()]);
+             // ### note, modifies src->pollfds, turning this loop quadratic (QTBUG-143853)!
+             p->socketNotifier->setEnabled(false);
++            // disabling from another thread leaves it registered, which would spin here
++            if (i < src->pollfds.size() && src->pollfds.at(i) == p) {
++                g_source_remove_poll(source, &p->pollfd);
++                src->pollfds.removeAt(i);
++                delete p;
++            }
+             i--;
+         } else {
+             pending = pending || ((p->pollfd.revents & p->pollfd.events) != 0);

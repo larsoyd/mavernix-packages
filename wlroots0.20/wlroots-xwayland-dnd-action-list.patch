@@ -1,0 +1,61 @@
+diff --git a/include/xwayland/xwm.h b/include/xwayland/xwm.h
+index 302518d..96fb05a 100644
+--- a/include/xwayland/xwm.h
++++ b/include/xwayland/xwm.h
+@@ -100,6 +100,7 @@ enum atom_name {
+ 	DND_ACTION_COPY,
+ 	DND_ACTION_ASK,
+ 	DND_ACTION_PRIVATE,
++	DND_ACTION_LIST,
+ 	NET_CLIENT_LIST,
+ 	NET_CLIENT_LIST_STACKING,
+ 	NET_WORKAREA,
+diff --git a/xwayland/selection/dnd.c b/xwayland/selection/dnd.c
+index f80a55d..0e5a367 100644
+--- a/xwayland/selection/dnd.c
++++ b/xwayland/selection/dnd.c
+@@ -58,11 +58,32 @@ static void xwm_dnd_send_event(struct wlr_xwm *xwm, xcb_atom_t type,
+ 	xwm_schedule_flush(xwm);
+ }
+ 
++// X11 targets such as Chromium read every allowed action from this list, the
++// position message carries only one
++static void xwm_dnd_set_action_list(struct wlr_xwm *xwm, uint32_t actions) {
++	xcb_atom_t list[3];
++	size_t n = 0;
++	if (actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) {
++		list[n++] = xwm->atoms[DND_ACTION_COPY];
++	}
++	if (actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) {
++		list[n++] = xwm->atoms[DND_ACTION_MOVE];
++	}
++	if (actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK) {
++		list[n++] = xwm->atoms[DND_ACTION_ASK];
++	}
++	xcb_change_property(xwm->xcb_conn, XCB_PROP_MODE_REPLACE,
++		xwm->dnd_selection.window, xwm->atoms[DND_ACTION_LIST],
++		XCB_ATOM_ATOM, 32, n, list);
++}
++
+ static void xwm_dnd_send_enter(struct wlr_xwm *xwm) {
+ 	struct wlr_drag *drag = xwm->drag;
+ 	assert(drag != NULL);
+ 	struct wl_array *mime_types = &drag->source->mime_types;
+ 
++	xwm_dnd_set_action_list(xwm, drag->source->actions);
++
+ 	xcb_client_message_data_t data = { 0 };
+ 	data.data32[0] = xwm->dnd_selection.window;
+ 	data.data32[1] = XDND_VERSION << 24;
+diff --git a/xwayland/xwm.c b/xwayland/xwm.c
+index f31163d..d2fb895 100644
+--- a/xwayland/xwm.c
++++ b/xwayland/xwm.c
+@@ -101,6 +101,7 @@ static const char *const atom_map[ATOM_LAST] = {
+ 	[DND_ACTION_COPY] = "XdndActionCopy",
+ 	[DND_ACTION_ASK] = "XdndActionAsk",
+ 	[DND_ACTION_PRIVATE] = "XdndActionPrivate",
++	[DND_ACTION_LIST] = "XdndActionList",
+ 	[NET_CLIENT_LIST] = "_NET_CLIENT_LIST",
+ 	[NET_CLIENT_LIST_STACKING] = "_NET_CLIENT_LIST_STACKING",
+ 	[NET_WORKAREA] = "_NET_WORKAREA",

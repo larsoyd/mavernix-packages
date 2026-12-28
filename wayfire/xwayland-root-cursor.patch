@@ -1,0 +1,27 @@
+diff --git a/src/core/seat/cursor.cpp b/src/core/seat/cursor.cpp
+index c884190..c013a76 100644
+--- a/src/core/seat/cursor.cpp
++++ b/src/core/seat/cursor.cpp
+@@ -28,6 +28,7 @@ wf::cursor_t::cursor_t(wf::seat_t *seat)
+     config_reloaded = [=] (auto)
+     {
+         init_xcursor();
++        xwayland_update_default_cursor();
+     };
+ 
+     wf::get_core().connect(&config_reloaded);
+diff --git a/src/view/xwayland.cpp b/src/view/xwayland.cpp
+index 1575bbe..a5225ff 100644
+--- a/src/view/xwayland.cpp
++++ b/src/view/xwayland.cpp
+@@ -290,7 +290,9 @@ void wf::xwayland_update_default_cursor()
+         return;
+     }
+ 
+-    auto xc     = wf::get_core_impl().seat->priv->cursor->xcursor;
++    auto xc = wf::get_core_impl().seat->priv->cursor->xcursor;
++    // nothing loads scale 1 while the pointer is hidden, and X would keep its own cross
++    wlr_xcursor_manager_load(xc, 1);
+     auto cursor = wlr_xcursor_manager_get_xcursor(xc, "left_ptr", 1);
+     if (cursor && (cursor->image_count > 0))
+     {

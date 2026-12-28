@@ -1,0 +1,86 @@
+# Maintainer: Antonio Rojas <arojas@archlinux.org>
+
+pkgname=kwi
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Modern and fast terminal for KDE Plasma and other desktops'
+arch=(x86_64)
+url='https://apps.kde.org/kwi/'
+license=(GPL-2.0-only GPL-3.0-only)
+depends=(
+  glibc
+  kcolorscheme
+  kconfig
+  kconfigwidgets
+  kcoreaddons
+  kdbusaddons
+  kguiaddons
+  ki18n
+  kiconthemes
+  kio
+  kirigami
+  kirigami-addons
+  kirigami-app-components
+  knotifications
+  kparts
+  kpty
+  kservice
+  kwidgetsaddons
+  kwindowsystem
+  kxmlgui
+  libghostty-vt
+  libstdc++
+  qqc2-desktop-style
+  qt6-base
+  qt6-declarative
+)
+makedepends=(
+  extra-cmake-modules
+  qt6-shadertools
+)
+source=(
+  https://download.kde.org/stable/$pkgname/$pkgver/$pkgname-$pkgver.tar.xz{,.sig}
+)
+sha256sums=('76f8d44265704a1a62c8ec6b75763753dbc466344d5597cdf4ce823566f6d141'
+            'SKIP')
+validpgpkeys=(B3DDDB9F432544A89CF89C573E7B50C5FC57EE47) # Eike Hein <hein@kde.org>
+
+build() {
+  cmake -B build -S $pkgname-$pkgver \
+    -DBUILD_TESTING=OFF
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+}
+
+# low tabs in the title bar shades, keys that send a text
+pkgrel+=.90
+source+=(terminal-input.patch tab-strip.patch)
+if declare -f prepare >/dev/null; then eval "_orig_$(declare -f prepare)"; else _orig_prepare() { :; }; fi
+prepare() {
+  _orig_prepare
+  patch -d $pkgname-$pkgver -Np1 -i "$srcdir/terminal-input.patch"
+  patch -d $pkgname-$pkgver -Np1 -i "$srcdir/tab-strip.patch"
+}
+check() {
+  ulimit -c 0
+  local dir rc=0
+  cmake -B check -S $pkgname-$pkgver -DBUILD_TESTING=ON -DBUILD_KPART=OFF
+  cmake --build check --target applicationtest terminalinputtest
+  dir=$(mktemp -d -p /tmp) || return 1
+  printf '%s' '<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>' > "$dir/bus.conf"
+  _kwi_test() {
+    env -i HOME="$dir" XDG_RUNTIME_DIR="$dir" PATH=/usr/bin LANG=C.UTF-8 LANGUAGE=en QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+      QT_FORCE_STDERR_LOGGING=1 LD_LIBRARY_PATH="$srcdir/check/bin" QML_IMPORT_PATH="$srcdir/check/libs/kwi-terminal/src/qml" \
+      timeout 60 dbus-run-session --config-file="$dir/bus.conf" -- "$srcdir/check/bin/$1" "${@:2}" </dev/null || rc=1
+  }
+  _kwi_test applicationtest tabStrip
+  _kwi_test terminalinputtest keyTextsReplaceKeys clearingTheSelection pointerShapeFollowsMouseTracking
+  rm -rf "$dir"
+  [ $rc = 0 ] || { echo "[kwi-check] result=fail"; return 1; }
+  echo "[kwi-check] result=pass"
+}
+sha256sums+=('d0dc5084b243fdaa06b795ccbe1aa3a88cce9e91028e267e949ea2e96b99f9cb'
+             '8262e6f4901d57716e00528882541a63bb853de4f62063e3ac9d34d18236da14')
