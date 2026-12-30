@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0100
+Subject: [PATCH] winewayland: show a new size once it is painted
+
+A resize copies the old pixels into the new surface, and while an edge is
+dragged the next configure arrives before WM_PAINT, so old scroll bars and
+borders stay behind in the picture. Paint the windows of the thread right after
+the resize and keep the surface back until that is done. A program that runs
+its own message loop while it handles the new size shows its window from there,
+and windows of other threads are not waited for.
+---
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -73,6 +73,7 @@
+     WM_WAYLAND_INIT_DISPLAY_DEVICES = WM_WINE_FIRST_DRIVER_MSG,
+     WM_WAYLAND_CONFIGURE,
+     WM_WAYLAND_SET_FOREGROUND,
++    WM_WAYLAND_SHOW_RESIZE,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -403,6 +404,8 @@
+     BOOL resizeable;
+     BOOL managed;
+     BOOL layered_attribs_set;
++    /* a new size is being laid out and painted */
++    BOOL painting_resize;
+ };
+ 
+ struct wayland_win_data *wayland_win_data_get(HWND hwnd);
+@@ -410,6 +413,7 @@
+ 
+ struct wayland_client_surface *get_client_surface(HWND hwnd);
+ void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
++BOOL is_window_painting_resize(HWND hwnd);
+ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region);
+ struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
+ void wayland_window_init(void);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -329,7 +329,7 @@
+     return ret;
+ }
+ 
+-static HWND *build_hwnd_list(void)
++static HWND *build_hwnd_list(HWND parent, DWORD tid)
+ {
+     NTSTATUS status;
+     HWND *list;
+@@ -338,7 +338,7 @@
+     for (;;)
+     {
+         if (!(list = malloc(count * sizeof(*list)))) return NULL;
+-        status = NtUserBuildHwndList(0, 0, 0, 0, 0, count, list, &count);
++        status = NtUserBuildHwndList(0, parent, !!parent, 0, tid, count, list, &count);
+         if (!status) return list;
+         free(list);
+         if (status != STATUS_BUFFER_TOO_SMALL) return NULL;
+@@ -351,7 +351,7 @@
+     UINT i;
+     BOOL ret = FALSE;
+ 
+-    if (!(list = build_hwnd_list())) return FALSE;
++    if (!(list = build_hwnd_list(0, 0))) return FALSE;
+ 
+     for (i = 0; list[i] != HWND_BOTTOM; i++)
+     {
+@@ -502,6 +502,47 @@
+     set_window_prop(hwnd, appmenu_supportedW, appmenu_supported);
+ }
+ 
++static BOOL set_window_painting_resize(HWND hwnd, BOOL painting)
++{
++    struct wayland_win_data *data;
++    BOOL ret;
++
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    ret = data->painting_resize;
++    data->painting_resize = painting;
++    wayland_win_data_release(data);
++    return ret;
++}
++
++BOOL is_window_painting_resize(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    BOOL ret;
++
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    ret = data->painting_resize;
++    wayland_win_data_release(data);
++    return ret;
++}
++
++static void wayland_show_resize(HWND hwnd)
++{
++    if (set_window_painting_resize(hwnd, FALSE)) NtUserExposeWindowSurface(hwnd, 0, NULL);
++}
++
++/* windows of other threads are left alone, waiting for a hung one would hang this one */
++static void paint_thread_windows(HWND hwnd)
++{
++    HWND *list;
++    UINT i;
++
++    NtUserRedrawWindow(hwnd, NULL, 0, RDW_UPDATENOW | RDW_NOCHILDREN);
++    if (!(list = build_hwnd_list(hwnd, GetCurrentThreadId()))) return;
++    for (i = 0; list[i] != HWND_BOTTOM; i++)
++        NtUserRedrawWindow(list[i], NULL, 0, RDW_UPDATENOW | RDW_NOCHILDREN);
++    free(list);
++}
++
+ static void wayland_configure_window(HWND hwnd)
+ {
+     struct wayland_surface *surface;
+@@ -513,6 +554,7 @@
+     BOOL needs_exit_size_move = FALSE;
+     BOOL restoring_from_minimize = FALSE;
+     BOOL decor_changed = FALSE;
++    BOOL resized;
+     struct wayland_win_data *data;
+     RECT rect, surface_rect;
+ 
+@@ -618,6 +660,7 @@
+     rect = map_rect_from_surface(surface, rect);
+     OffsetRect(&rect, data->rects.window.left, data->rects.window.top);
+     if (!IsRectEmpty(&rect)) rect = window_rect_from_visible(&data->rects, rect);
++    resized = !IsRectEmpty(&rect) && !(flags & SWP_NOSIZE) && !EqualRect(&rect, &data->rects.window);
+ 
+     wayland_win_data_release(data);
+ 
+@@ -645,11 +688,24 @@
+         flags |= SWP_NOSENDCHANGING;
+     }
+ 
++    if (resized)
++    {
++        set_window_painting_resize(hwnd, TRUE);
++        /* only reached before the end of this function by a program that runs its own message loop */
++        NtUserPostMessage(hwnd, WM_WAYLAND_SHOW_RESIZE, 0, 0);
++    }
+     NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
+ 
+     /* a frame that only shrinks paints nothing, and only a flush acks the new mode */
+     if (decor_changed)
+         NtUserRedrawWindow(hwnd, NULL, 0, RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_ALLCHILDREN);
++
++    /* the old pixels were copied to the new size, and the next configure would come before WM_PAINT */
++    if (resized)
++    {
++        paint_thread_windows(hwnd);
++        wayland_show_resize(hwnd);
++    }
+ }
+ 
+ /**********************************************************************
+@@ -665,6 +721,9 @@
+     case WM_WAYLAND_CONFIGURE:
+         wayland_configure_window(hwnd);
+         return 0;
++    case WM_WAYLAND_SHOW_RESIZE:
++        wayland_show_resize(hwnd);
++        return 0;
+     case WM_WAYLAND_SET_FOREGROUND:
+         NtUserSetForegroundWindowInternal(hwnd);
+         return 0;
+diff --git a/dlls/winewayland.drv/window_surface.c b/dlls/winewayland.drv/window_surface.c
+--- a/dlls/winewayland.drv/window_surface.c
++++ b/dlls/winewayland.drv/window_surface.c
+@@ -380,6 +380,9 @@
+     HRGN copy_from_window_region;
+     uint32_t buffer_format;
+ 
++    /* the damage is kept and shown with the finished window */
++    if (is_window_painting_resize(window_surface->hwnd)) return FALSE;
++
+     surface_damage_region = NtGdiCreateRectRgn(rect->left + dirty->left, rect->top + dirty->top,
+                                                rect->left + dirty->right, rect->top + dirty->bottom);
+     if (!surface_damage_region)

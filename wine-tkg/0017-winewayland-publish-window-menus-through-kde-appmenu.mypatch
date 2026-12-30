@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Fri, 20 Nov 2026 04:00:00 +0100
+Subject: [PATCH] winewayland: Publish a window's menu address through
+ org_kde_kwin_appmenu.
+
+A program that exports a window's menu over DBusMenu puts a global atom
+naming "service object-path" in the window property __wine_appmenu_address.
+The driver hands it to the compositor on that window's own surface whenever
+the window moves or is shown again, and clears it when the property goes.
+Toplevels it can do this for carry __wine_appmenu_supported.
+
+---
+diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
+index afe7902797960bb49767ff2cc070749b30d63d61..3e351cfd3926fbf7ba9b2546d65449d260c08878 100644
+--- a/dlls/winewayland.drv/Makefile.in
++++ b/dlls/winewayland.drv/Makefile.in
+@@ -7,6 +7,7 @@ IMPORTS = user32 win32u
+ VER_FILEDESCRIPTION_STR = "Wine Wayland driver"
+ 
+ SOURCES = \
++	appmenu.xml \
+ 	alpha-modifier-v1.xml \
+ 	color-management-v1.xml \
+ 	cursor-shape-v1.xml \
+diff --git a/dlls/winewayland.drv/appmenu.xml b/dlls/winewayland.drv/appmenu.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..02a72f7ef4c8111a3703a49f4386d3d462a416b8
+--- /dev/null
++++ b/dlls/winewayland.drv/appmenu.xml
+@@ -0,0 +1,40 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="appmenu">
++  <copyright><![CDATA[
++    SPDX-FileCopyrightText: 2017 David Edmundson
++
++    SPDX-License-Identifier: MIT
++  ]]></copyright>
++  <interface name="org_kde_kwin_appmenu_manager" version="2">
++      <description summary="appmenu dbus address interface">
++          This interface allows a client to link a window (or wl_surface) to an com.canonical.dbusmenu
++          interface registered on DBus.
++      </description>
++      <request name="create">
++          <arg name="id" type="new_id" interface="org_kde_kwin_appmenu"/>
++          <arg name="surface" type="object" interface="wl_surface"/>
++      </request>
++      <!-- version 2 additions-->
++      <request name="release" type="destructor" since="2">
++          <description summary="destroy the org_kde_kwin_appmenu_manager object" />
++      </request>
++  </interface>
++  <interface name="org_kde_kwin_appmenu" version="2">
++      <description summary="appmenu dbus address interface">
++          The DBus service name and object path where the appmenu interface is present
++          The object should be registered on the session bus before sending this request.
++          If not applicable, clients should remove this object.
++      </description>
++      <request name="set_address">
++          <description summary="initialise or update the location of the AppMenu interface">
++              Set or update the service name and object path.
++              Strings should be formatted in Latin-1 matching the relevant DBus specifications.
++          </description>
++          <arg name="service_name" type="string" />
++          <arg name="object_path" type="string" />
++      </request>
++      <request name="release" type="destructor">
++        <description summary="release the appmenu object"/>
++      </request>
++  </interface>
++</protocol>
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index fa1094e6308553c783c5ff613a5ab0282e8b8d6e..8ae0193fa5fe328013d4d042bbdf0f1e03f37d6b 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -234,6 +234,12 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+         wp_color_manager_v1_add_listener(process_wayland.wp_color_manager_v1,
+                                          &color_manager_listener, NULL);
+     }
++    else if (strcmp(interface, "org_kde_kwin_appmenu_manager") == 0)
++    {
++        process_wayland.org_kde_kwin_appmenu_manager =
++            wl_registry_bind(registry, id, &org_kde_kwin_appmenu_manager_interface,
++                             version < 2 ? version : 2);
++    }
+     else if (strcmp(interface, "zxdg_decoration_manager_v1") == 0)
+     {
+         if (wayland_disable_ssd()) return;
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index dfcb7d884ce30566ea99fb417bffc3cb9429d7e0..913f3c6861d32c1cedd5e5fb3eabbf18fa4b0267 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -626,6 +626,13 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+         surface->decor_request = 0;
+         surface->decor_refused = FALSE;
+ 
++        if (surface->appmenu)
++        {
++            org_kde_kwin_appmenu_release(surface->appmenu);
++            surface->appmenu = NULL;
++        }
++        surface->appmenu_sent = 0;
++
+         if (surface->xdg_toplevel)
+         {
+             xdg_toplevel_destroy(surface->xdg_toplevel);
+@@ -665,6 +672,62 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+     wl_display_flush(process_wayland.wl_display);
+ }
+ 
++static BOOL appmenu_address(ATOM atom, char *service, char **path, size_t size)
++{
++    char buffer[sizeof(ATOM_BASIC_INFORMATION) + 256 * sizeof(WCHAR)];
++    ATOM_BASIC_INFORMATION *info = (ATOM_BASIC_INFORMATION *)buffer;
++    ULONG length, i;
++
++    if (NtQueryInformationAtom(atom, AtomBasicInformation, buffer, sizeof(buffer), NULL)) return FALSE;
++    length = info->NameLength / sizeof(WCHAR);
++    if (length >= size) return FALSE;
++    for (i = 0; i < length; i++)
++    {
++        if (info->Name[i] < ' ' || info->Name[i] > '~') return FALSE;
++        service[i] = info->Name[i];
++    }
++    service[length] = 0;
++    if (!(*path = strchr(service, ' '))) return FALSE;
++    *(*path)++ = 0;
++    return *service && **path == '/' && !strchr(*path, ' ');
++}
++
++/**********************************************************************
++ *          wayland_surface_publish_appmenu
++ *
++ * Gives the compositor the DBusMenu address of a toplevel, or takes it back
++ * when atom is 0.
++ */
++void wayland_surface_publish_appmenu(struct wayland_surface *surface, ATOM atom)
++{
++    char service[256], *path;
++
++    if (!process_wayland.org_kde_kwin_appmenu_manager || !wayland_surface_is_toplevel(surface)) return;
++    if (surface->appmenu_sent == atom) return;
++
++    if (!atom)
++    {
++        /* releasing the object leaves the old address on the window */
++        if (surface->appmenu) org_kde_kwin_appmenu_set_address(surface->appmenu, "", "");
++    }
++    else if (!appmenu_address(atom, service, &path, sizeof(service)))
++    {
++        WARN("hwnd=%p unusable appmenu address atom %#x\n", surface->hwnd, atom);
++        return;
++    }
++    else
++    {
++        if (!surface->appmenu)
++            surface->appmenu = org_kde_kwin_appmenu_manager_create(
++                process_wayland.org_kde_kwin_appmenu_manager, surface->wl_surface);
++        TRACE("hwnd=%p appmenu %s %s\n", surface->hwnd, service, path);
++        org_kde_kwin_appmenu_set_address(surface->appmenu, service, path);
++    }
++
++    surface->appmenu_sent = atom;
++    wl_display_flush(process_wayland.wl_display);
++}
++
+ /**********************************************************************
+  *          wayland_surface_attach_shm
+  *
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 637ef11f09ff4cd77bf7b0897b59dc1f61fd79d9..0056108e98627c5347ecbeb6f0671b8abb3fcff0 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -43,6 +43,7 @@
+ #include "fractional-scale-v1-client-protocol.h"
+ #include "color-management-v1-client-protocol.h"
+ #include "xdg-decoration-unstable-v1-client-protocol.h"
++#include "appmenu-client-protocol.h"
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -189,6 +190,7 @@ struct wayland
+     struct wp_alpha_modifier_v1 *wp_alpha_modifier_v1;
+     struct wp_color_manager_v1 *wp_color_manager_v1;
+     struct zxdg_decoration_manager_v1 *zxdg_decoration_manager_v1;
++    struct org_kde_kwin_appmenu_manager *org_kde_kwin_appmenu_manager;
+     struct wayland_seat seat;
+     struct wayland_keyboard keyboard;
+     struct wayland_pointer pointer;
+@@ -300,6 +302,8 @@ struct wayland_surface
+             struct zxdg_toplevel_decoration_v1 *zxdg_toplevel_decoration_v1;
+             enum zxdg_toplevel_decoration_v1_mode decor_request;
+             BOOL decor_refused;
++            struct org_kde_kwin_appmenu *appmenu;
++            ATOM appmenu_sent;
+         };
+         struct
+         {
+@@ -343,6 +347,7 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_
+ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+                                      struct wayland_surface *parent);
+ void wayland_surface_clear_role(struct wayland_surface *surface);
++void wayland_surface_publish_appmenu(struct wayland_surface *surface, ATOM atom);
+ void wayland_surface_attach_shm(struct wayland_surface *surface,
+                                 struct wayland_shm_buffer *shm_buffer,
+                                 HRGN surface_damage_region);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index fc708368d31014d5869eeee3983634dbd7770aaa..97ce3770ef6c4512d58ff49fcb27ab1332689198 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -435,6 +435,18 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+     return TRUE;
+ }
+ 
++static const WCHAR appmenu_addressW[] =
++    {'_','_','w','i','n','e','_','a','p','p','m','e','n','u','_','a','d','d','r','e','s','s',0};
++static const WCHAR appmenu_supportedW[] =
++    {'_','_','w','i','n','e','_','a','p','p','m','e','n','u','_','s','u','p','p','o','r','t','e','d',0};
++
++static void set_window_prop(HWND hwnd, const WCHAR *name, ULONG value)
++{
++    if (HandleToULong(NtUserGetProp(hwnd, name)) == value) return;
++    if (value) NtUserSetProp(hwnd, name, ULongToHandle(value));
++    else NtUserRemoveProp(hwnd, name);
++}
++
+ /***********************************************************************
+  *           WAYLAND_WindowPosChanged
+  */
+@@ -445,6 +457,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     struct wayland_surface *owner_surface;
+     struct wayland_win_data *data, *owner_data;
+     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
++    ATOM appmenu = HandleToULong(NtUserGetProp(hwnd, appmenu_addressW));
++    BOOL appmenu_supported = FALSE;
+ 
+     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
+ 
+@@ -475,8 +489,17 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         wayland_win_data_update_wayland_state(data);
+     }
+ 
++    if (data->wayland_surface && wayland_surface_is_toplevel(data->wayland_surface))
++    {
++        wayland_surface_publish_appmenu(data->wayland_surface, appmenu);
++        appmenu_supported = process_wayland.org_kde_kwin_appmenu_manager && data->managed;
++    }
++
+     if (owner_data) wayland_win_data_release(owner_data);
+     wayland_win_data_release(data);
++
++    /* a program that exports its own menu reads this to know where to put the address */
++    set_window_prop(hwnd, appmenu_supportedW, appmenu_supported);
+ }
+ 
+ static void wayland_configure_window(HWND hwnd)
+-- 
+2.53.0

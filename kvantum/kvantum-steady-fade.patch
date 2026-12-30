@@ -1,0 +1,954 @@
+diff -ru a/Kvantum/style/Kvantum.cpp b/Kvantum/style/Kvantum.cpp
+--- a/Kvantum/style/Kvantum.cpp
++++ b/Kvantum/style/Kvantum.cpp
+@@ -74,7 +74,7 @@
+ #define LIMITED_EXPANSION 14 // when the frame expansion should be limited
+ #define MIN_CONTRAST_RATIO 3.5
+ 
+-#define OPACITY_STEP 20 // percent
++#define FADE_TIME 200 // ms a change of state takes
+ 
+ namespace Kvantum
+ {
+@@ -153,7 +153,8 @@
+   return colName;
+ }
+ 
+-/* linear cross-fade of two semi-transparent layers without alpha double-exposure */
++/* linear cross-fade of two pictures. Each is drawn whole on the device's own pixels and they
++   are mixed once, so equal pictures stay equal and nothing clips, darkens or shifts midway */
+ template <typename PrevFn, typename NextFn>
+ static void crossFadeLayer(QPainter *painter, const QRect &rect, int opacityPercent,
+                            PrevFn &&drawPrev, NextFn &&drawNext)
+@@ -163,30 +164,55 @@
+     drawPrev(painter);
+     return;
+   }
+-  if (opacityPercent >= 100 || rect.isEmpty())
++  const QTransform device = painter->deviceTransform();
++  const QRect box = device.mapRect(QRectF(rect)).toAlignedRect();
++  if (opacityPercent >= 100 || box.isEmpty())
+   {
+     drawNext(painter);
+     return;
+   }
+   const qreal dpr = painter->device() ? painter->device()->devicePixelRatioF() : 1.0;
+-  const int pw = qMax(1, qCeil(rect.width() * dpr));
+-  const int ph = qMax(1, qCeil(rect.height() * dpr));
+-  QImage buf(pw, ph, QImage::Format_ARGB32_Premultiplied);
+-  buf.setDevicePixelRatio(dpr);
+-  buf.fill(Qt::transparent);
+-  QPainter bp(&buf);
+-  bp.setRenderHints(painter->renderHints());
+-  bp.translate(-rect.topLeft());
+-  const qreal t = static_cast<qreal>(opacityPercent) / 100.0;
+-  bp.setOpacity(1.0 - t);
+-  drawPrev(&bp);
+-  bp.setCompositionMode(QPainter::CompositionMode_Plus);
+-  bp.setOpacity(t);
+-  drawNext(&bp);
+-  bp.end();
+-  painter->drawImage(rect.topLeft(), buf);
++  /* divided, as a factor of 1/dpr is off by enough to round parts on half a pixel the other way */
++  const QTransform toBox(device.m11()/dpr, device.m12()/dpr, device.m21()/dpr, device.m22()/dpr,
++                         (device.dx() - box.x())/dpr, (device.dy() - box.y())/dpr);
++  auto picture = [&](auto &&draw) {
++    QImage image(box.size(), QImage::Format_ARGB32_Premultiplied);
++    image.setDevicePixelRatio(dpr);
++    image.fill(Qt::transparent);
++    QPainter p(&image);
++    p.setRenderHints(painter->renderHints());
++    p.setWorldTransform(toBox);
++    draw(&p);
++    p.end();
++    image.setDevicePixelRatio(1.0);
++    return image;
++  };
++  QImage mix = picture(drawPrev);
++  const QImage next = picture(drawNext);
++  QPainter mp(&mix);
++  mp.setCompositionMode(QPainter::CompositionMode_Source);
++  mp.setOpacity(static_cast<qreal>(opacityPercent)/100.0);
++  mp.drawImage(0, 0, next);
++  mp.end();
++  painter->save();
++  painter->setWorldTransform(QTransform::fromTranslate(box.x(), box.y())
++                             * device.inverted() * painter->worldTransform());
++  painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
++  painter->drawImage(0, 0, mix);
++  painter->restore();
+ }
+ 
++/* the same for the frame and interior of one element in two states */
++template <typename DrawFn>
++static void crossFadeStates(QPainter *painter, const QRect &rect, int expansion, int opacityPercent,
++                            const QString &prevState, const QString &nextState, DrawFn &&draw)
++{
++  crossFadeLayer(painter, rect.adjusted(-expansion, -expansion, expansion, expansion), opacityPercent,
++                 [&](QPainter *p) { draw(p, prevState); },
++                 [&](QPainter *p) { draw(p, nextState); });
++}
++
++
+ /* milliseconds on one clock for every moving part */
+ static qint64 movingClock()
+ {
+@@ -953,10 +979,9 @@
+     opacityTimer_->stop();
+   else
+   {
+-    if (animationOpacity_ <= 100 - OPACITY_STEP)
+-      animationOpacity_ += OPACITY_STEP;
+-    else
+-      animationOpacity_ = 100;
++    if (animationOpacity_ <= 0)
++      fadeStart_ = movingClock() - ANIMATION_FRAME;
++    animationOpacity_ = qBound(1, static_cast<int>((movingClock() - fadeStart_)*100/FADE_TIME), 100);
+     animatedWidget_->update();
+   }
+ }
+@@ -967,10 +992,9 @@
+     opacityTimerOut_->stop();
+   else
+   {
+-    if (animationOpacityOut_ <= 100 - OPACITY_STEP)
+-      animationOpacityOut_ += OPACITY_STEP;
+-    else
+-      animationOpacityOut_ = 100;
++    if (animationOpacityOut_ <= 0)
++      fadeStartOut_ = movingClock() - ANIMATION_FRAME;
++    animationOpacityOut_ = qBound(1, static_cast<int>((movingClock() - fadeStartOut_)*100/FADE_TIME), 100);
+     animatedWidgetOut_->update();
+   }
+ }
+@@ -3646,15 +3670,14 @@
+             else
+               animationOpacity_ = 100;
+           }
+-          else if (animationOpacity < 100)
+-            renderFrame(painter,option->rect,fspec,fspec.element+"-"+animationStartState);
+-          painter->save();
+-          painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+         }
+-        renderFrame(painter,option->rect,fspec,fspec.element+"-"+fStatus);
++        crossFadeStates(painter, option->rect, fspec.expansion, animate ? animationOpacity : 100,
++                        animationStartState, fStatus,
++          [&](QPainter *p, const QString &state) {
++            renderFrame(p,option->rect,fspec,fspec.element+"-"+state);
++          });
+         if (animate)
+         {
+-          painter->restore();
+           if (animationOpacity >= 100)
+           {
+             if (fStatus.startsWith(KL1("normal")))
+@@ -4104,27 +4127,17 @@
+           else
+             animationOpacity_ = 100;
+         }
+-        else if (animationOpacity < 100)
+-        {
+-          renderFrame(painter,option->rect,fspec,fspec.element+"-"+animationStartState);
+-          if (!fillWidgetInterior)
+-            renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-"+animationStartState);
+-        }
+-        painter->save();
+-        painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+       }
+       /* force frame */
+-      renderFrame(painter,
+-                  /*isLibreoffice_ && !sbOpt ?
+-                    option->rect.adjusted(fspec.left,fspec.top,-fspec.right,-fspec.bottom) :*/
+-                    option->rect,
+-                  fspec,
+-                  fspec.element+"-"+leStatus);
+-      if (!fillWidgetInterior)
+-        renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-"+leStatus);
++      crossFadeStates(painter, option->rect, fspec.expansion, animate ? animationOpacity : 100,
++                      animationStartState, leStatus,
++        [&](QPainter *p, const QString &state) {
++          renderFrame(p,option->rect,fspec,fspec.element+"-"+state);
++          if (!fillWidgetInterior)
++            renderInterior(p,option->rect,fspec,ispec,ispec.element+"-"+state);
++        });
+       if (animate)
+       {
+-        painter->restore();
+         if (animationOpacity >= 100)
+         {
+           if (leStatus.startsWith(KL1("normal")))
+@@ -4967,32 +4980,24 @@
+             else
+               animationOpacity_ = 100;
+           }
+-          else if (animationOpacity < 100 && animatePanel)
+-          {
+-            _status = animationStartState;
+-            if (tspec_.combo_focus_rect)
+-              _status.replace(KL1("pressed"), KL1("normal"));
+-            if (!fillWidgetInterior)
+-              renderInterior(painter,r,fspec,ispec,ispec.element+"-"+_status);
+-            renderFrame(painter,r,fspec,fspec.element+"-"+_status);
+-          }
+-          if (animatePanel)
+-          {
+-            painter->save();
+-            painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+-          }
+         }
++        QString prevStatus(animationStartState);
+         _status = status;
+         if (tspec_.combo_focus_rect)
++        {
++          prevStatus.replace(KL1("pressed"), KL1("normal"));
+           _status.replace(KL1("pressed"), KL1("normal"));
+-        if (!fillWidgetInterior)
+-          renderInterior(painter,r,fspec,ispec,ispec.element+"-"+_status);
+-        renderFrame(painter,r,fspec,fspec.element+"-"+_status);
++        }
++        crossFadeStates(painter, r, fspec.expansion, animate && animatePanel ? animationOpacity : 100,
++                        prevStatus, _status,
++          [&](QPainter *p, const QString &state) {
++            if (!fillWidgetInterior)
++              renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++            renderFrame(p,r,fspec,fspec.element+"-"+state);
++          });
+ 
+         if (animate)
+         {
+-          if (animatePanel)
+-            painter->restore();
+           if (animationOpacity >= 100)
+           {
+             if (animatedWidget_ == widget)
+@@ -5160,29 +5165,23 @@
+           animationOpacity_ = 0;
+           opacityTimer_->start(ANIMATION_FRAME);
+         }
+-        if (animationOpacity_ < 100)
+-        {
+-          renderIndicator(painter,option->rect,fspec,dspec,
+-                                  dspec.element+"-close-"+animationStartState,option->direction);
+-        }
+-        painter->save();
+-        painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
+       }
+ 
+-      if (pseudoState)
+-      {
+-        if(!renderIndicator(painter,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction))
+-        { // the "toggledX" pseudo-state doesn't exist
+-          status = "toggled" + (isWidgetInactive(widget) ? "-inactive" : QString());
+-          renderIndicator(painter,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction);
+-        }
+-      }
+-      else
+-        renderIndicator(painter,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction);
++      crossFadeLayer(painter, option->rect, animate ? animationOpacity_ : 100,
++        [&](QPainter *p) {
++          renderIndicator(p,option->rect,fspec,dspec,dspec.element+"-close-"+animationStartState,option->direction);
++        },
++        [&](QPainter *p) {
++          if (!renderIndicator(p,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction)
++              && pseudoState)
++          { // the "toggledX" pseudo-state doesn't exist
++            status = "toggled" + (isWidgetInactive(widget) ? "-inactive" : QString());
++            renderIndicator(p,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction);
++          }
++        });
+ 
+       if (animate)
+       {
+-          painter->restore();
+           if (animationOpacity_ >= 100)
+             styleObject->setProperty("_kv_state", status);
+       }
+@@ -9171,22 +9170,17 @@
+       bool animate(canAnimate && opacityTimer_->isActive());
+       if (animate)
+       {
+-        qreal opacity = painter->opacity();
+         if (animationStartState_ == sStatus)
+           animationOpacity_ = 100;
+-        else if (animationOpacity_ < 100)
+-        {
+-          renderFrame(painter,r,fspec,fspec.element+"-"+animationStartState_);
+-          renderInterior(painter,r,fspec,ispec,ispec.element+"-"+animationStartState_);
+-        }
+-        painter->save();
+-        painter->setOpacity(qMin(static_cast<qreal>(animationOpacity_)/100.0, opacity));
+       }
+-      renderFrame(painter,r,fspec,fspec.element+"-"+sStatus);
+-      renderInterior(painter,r,fspec,ispec,ispec.element+"-"+sStatus);
++      crossFadeStates(painter, r, fspec.expansion, animate ? animationOpacity_ : 100,
++                      animationStartState_, sStatus,
++        [&](QPainter *p, const QString &state) {
++          renderFrame(p,r,fspec,fspec.element+"-"+state);
++          renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++        });
+       if (animate)
+       {
+-        painter->restore();
+         if (animationOpacity_ >= 100)
+           animationStartState_ = sStatus;
+       }
+@@ -11714,21 +11708,16 @@
+               else
+                 animationOpacity_ = 100;
+             }
+-            else if (animationOpacity < 100)
+-            {
+-              renderFrame(painter,r,fspec,fspec.element+"-"+animationStartState);
+-              if (!fillWidgetInterior)
+-                renderInterior(painter,r,fspec,ispec,ispec.element+"-"+animationStartState);
+-            }
+-            painter->save();
+-            painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+           }
+-          renderFrame(painter,r,fspec,fspec.element+"-"+leStatus);
+-          if (!fillWidgetInterior)
+-            renderInterior(painter,r,fspec,ispec,ispec.element+"-"+leStatus);
++          crossFadeStates(painter, r, fspec.expansion, animate ? animationOpacity : 100,
++                          animationStartState, leStatus,
++            [&](QPainter *p, const QString &state) {
++              renderFrame(p,r,fspec,fspec.element+"-"+state);
++              if (!fillWidgetInterior)
++                renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++            });
+           if (animate)
+           {
+-            painter->restore();
+             if (animationOpacity >= 100)
+             {
+               if (leStatus.startsWith(KL1("normal")))
+@@ -12129,67 +12118,56 @@
+                   else
+                     animationOpacity_ = 100;
+                 }
+-                else if (animationOpacity < 100)
+-                {
+-                  if (animatePanel)
+-                  {
+-                    _status = animationStartState;
+-                    if (tspec_.combo_focus_rect)
+-                      _status.replace(KL1("pressed"), KL1("normal"));
+-                    renderFrame(painter,r,fspec,fspec.element+"-"+_status);
+-                    if (!fillWidgetInterior)
+-                      renderInterior(painter,r,fspec,ispec,ispec.element+"-"+_status);
+-                  }
+-                  if (!drwaAsLineEdit && opt->editable)
++              }
++              QString prevStatus(animationStartState);
++              _status = status;
++              if (tspec_.combo_focus_rect)
++              {
++                prevStatus.replace(KL1("pressed"), KL1("normal"));
++                _status.replace(KL1("pressed"), KL1("normal"));
++              }
++              const bool hasEditPart = !drwaAsLineEdit && opt->editable;
++              auto drawPanel = [&](QPainter *p, const QString &state) {
++                renderFrame(p,r,fspec,fspec.element+"-"+state);
++                if (!fillWidgetInterior)
++                  renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++              };
++              const bool fades = animate && (animatePanel || hasEditPart);
++              crossFadeLayer(painter,
++                             (hasEditPart ? r.united(leOpt.rect) : r)
++                               .adjusted(-fspec.expansion, -fspec.expansion, fspec.expansion, fspec.expansion),
++                             fades ? animationOpacity : 100,
++                [&](QPainter *p) {
++                  drawPanel(p, animatePanel ? prevStatus : _status);
++                  if (hasEditPart)
+                   {
+                     if (!mouseAnimation)
+                       leOpt.state = State_Enabled | State_Active | State_HasFocus;
+                     else
+                       leOpt.state = opt->state & (State_Enabled);
+-                    drawComboLineEdit(&leOpt, painter, cb->lineEdit(), widget,
++                    drawComboLineEdit(&leOpt, p, cb->lineEdit(), widget, leGroup, fillWidgetInterior);
++                  }
++                },
++                [&](QPainter *p) {
++                  drawPanel(p, _status);
++                  if (hasEditPart)
++                  {
++                    leOpt.state = (opt->state & (State_Enabled | State_MouseOver | State_HasFocus))
++                                  | State_KeyboardFocusChange;
++                    if (libreoffice)
++                      p->restore();
++                    drawComboLineEdit(&leOpt, p, cb ? cb->lineEdit() : nullptr, widget,
+                                       leGroup, fillWidgetInterior);
++                    if (libreoffice)
++                    {
++                      p->save();
++                      p->setOpacity(0.5);
++                    }
+                   }
+-                }
+-                if (animatePanel)
+-                {
+-                  painter->save();
+-                  painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+-                }
+-              }
+-              _status = status;
+-              if (tspec_.combo_focus_rect)
+-                _status.replace(KL1("pressed"), KL1("normal"));
+-              renderFrame(painter,r,fspec,fspec.element+"-"+_status);
+-              if (!fillWidgetInterior)
+-                renderInterior(painter,r,fspec,ispec,ispec.element+"-"+_status);
+-
+-              /* draw the line-edit part */
+-              if (!drwaAsLineEdit && opt->editable)
+-              {
+-                leOpt.state = (opt->state & (State_Enabled | State_MouseOver | State_HasFocus))
+-                              | State_KeyboardFocusChange;
+-                if (animate && !animatePanel)
+-                {
+-                  painter->save();
+-                  painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+-                }
+-                if (libreoffice)
+-                  painter->restore();
+-                drawComboLineEdit(&leOpt, painter, cb ? cb->lineEdit() : nullptr, widget,
+-                                  leGroup, fillWidgetInterior);
+-                if (libreoffice)
+-                {
+-                  painter->save();
+-                  painter->setOpacity(0.5);
+-                }
+-                else if (animate && !animatePanel)
+-                  painter->restore();
+-              }
++                });
+ 
+               if (animate)
+               {
+-                if (animatePanel)
+-                  painter->restore();
+                 if (animationOpacity >= 100)
+                 {
+                   if (!mouseAnimation)
+@@ -12980,19 +12958,15 @@
+           {
+             if (animationStartState_ == status)
+               animationOpacity_ = 100;
+-            else if (animationOpacity_ < 100)
+-            {
+-              renderFrame(painter,r,fspec,fspec.element+"-"+animationStartState_);
+-              renderInterior(painter,r,fspec,ispec,ispec.element+"-"+animationStartState_);
+-            }
+-            painter->save();
+-            painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
+           }
+-          renderFrame(painter,r,fspec,fspec.element+"-"+status);
+-          renderInterior(painter,r,fspec,ispec,ispec.element+"-"+status);
++          crossFadeStates(painter, r, fspec.expansion, animate ? animationOpacity_ : 100,
++                          animationStartState_, status,
++            [&](QPainter *p, const QString &state) {
++              renderFrame(p,r,fspec,fspec.element+"-"+state);
++              renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++            });
+           if (animate)
+           {
+-            painter->restore();
+             if (animationOpacity_ >= 100)
+               animationStartState_ = status;
+           }
+diff -ru a/Kvantum/style/Kvantum.h b/Kvantum/style/Kvantum.h
+--- a/Kvantum/style/Kvantum.h
++++ b/Kvantum/style/Kvantum.h
+@@ -34,7 +34,7 @@
+ 
+ // definitions shared by source files
+ #define SLIDER_TICK_SIZE 5 // 10 at most
+-#define ANIMATION_FRAME 40 // in ms
++#define ANIMATION_FRAME 4 // in ms, under one frame of a fast screen
+ 
+ QT_BEGIN_NAMESPACE
+ class QSvgRenderer;
+@@ -464,6 +464,7 @@
+ 
+     QTimer *opacityTimer_, *opacityTimerOut_;
+     mutable int animationOpacity_, animationOpacityOut_; // A value >= 100 stops state change animation.
++    qint64 fadeStart_ = 0, fadeStartOut_ = 0; // when the running fades began
+     /* The start state for state change animation */
+     mutable QString animationStartState_, animationStartStateOut_;
+     /* The widget whose state change is animated */
+diff -ru a/Kvantum/style/qt5/Kvantum5.cpp b/Kvantum/style/qt5/Kvantum5.cpp
+--- a/Kvantum/style/qt5/Kvantum5.cpp
++++ b/Kvantum/style/qt5/Kvantum5.cpp
+@@ -74,7 +74,7 @@
+ #define LIMITED_EXPANSION 14 // when the frame expansion should be limited
+ #define MIN_CONTRAST_RATIO 3.5
+ 
+-#define OPACITY_STEP 20 // percent
++#define FADE_TIME 200 // ms a change of state takes
+ 
+ namespace Kvantum
+ {
+@@ -188,7 +188,8 @@
+   return static_cast<int>(movingClock() * speed / 1000 % width);
+ }
+ 
+-/* linear cross-fade of two semi-transparent layers without alpha double-exposure */
++/* linear cross-fade of two pictures. Each is drawn whole on the device's own pixels and they
++   are mixed once, so equal pictures stay equal and nothing clips, darkens or shifts midway */
+ template <typename PrevFn, typename NextFn>
+ static void crossFadeLayer(QPainter *painter, const QRect &rect, int opacityPercent,
+                            PrevFn &&drawPrev, NextFn &&drawNext)
+@@ -198,30 +199,55 @@
+     drawPrev(painter);
+     return;
+   }
+-  if (opacityPercent >= 100 || rect.isEmpty())
++  const QTransform device = painter->deviceTransform();
++  const QRect box = device.mapRect(QRectF(rect)).toAlignedRect();
++  if (opacityPercent >= 100 || box.isEmpty())
+   {
+     drawNext(painter);
+     return;
+   }
+   const qreal dpr = painter->device() ? painter->device()->devicePixelRatioF() : 1.0;
+-  const int pw = qMax(1, qCeil(rect.width() * dpr));
+-  const int ph = qMax(1, qCeil(rect.height() * dpr));
+-  QImage buf(pw, ph, QImage::Format_ARGB32_Premultiplied);
+-  buf.setDevicePixelRatio(dpr);
+-  buf.fill(Qt::transparent);
+-  QPainter bp(&buf);
+-  bp.setRenderHints(painter->renderHints());
+-  bp.translate(-rect.topLeft());
+-  const qreal t = static_cast<qreal>(opacityPercent) / 100.0;
+-  bp.setOpacity(1.0 - t);
+-  drawPrev(&bp);
+-  bp.setCompositionMode(QPainter::CompositionMode_Plus);
+-  bp.setOpacity(t);
+-  drawNext(&bp);
+-  bp.end();
+-  painter->drawImage(rect.topLeft(), buf);
++  /* divided, as a factor of 1/dpr is off by enough to round parts on half a pixel the other way */
++  const QTransform toBox(device.m11()/dpr, device.m12()/dpr, device.m21()/dpr, device.m22()/dpr,
++                         (device.dx() - box.x())/dpr, (device.dy() - box.y())/dpr);
++  auto picture = [&](auto &&draw) {
++    QImage image(box.size(), QImage::Format_ARGB32_Premultiplied);
++    image.setDevicePixelRatio(dpr);
++    image.fill(Qt::transparent);
++    QPainter p(&image);
++    p.setRenderHints(painter->renderHints());
++    p.setWorldTransform(toBox);
++    draw(&p);
++    p.end();
++    image.setDevicePixelRatio(1.0);
++    return image;
++  };
++  QImage mix = picture(drawPrev);
++  const QImage next = picture(drawNext);
++  QPainter mp(&mix);
++  mp.setCompositionMode(QPainter::CompositionMode_Source);
++  mp.setOpacity(static_cast<qreal>(opacityPercent)/100.0);
++  mp.drawImage(0, 0, next);
++  mp.end();
++  painter->save();
++  painter->setWorldTransform(QTransform::fromTranslate(box.x(), box.y())
++                             * device.inverted() * painter->worldTransform());
++  painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
++  painter->drawImage(0, 0, mix);
++  painter->restore();
+ }
+ 
++/* the same for the frame and interior of one element in two states */
++template <typename DrawFn>
++static void crossFadeStates(QPainter *painter, const QRect &rect, int expansion, int opacityPercent,
++                            const QString &prevState, const QString &nextState, DrawFn &&draw)
++{
++  crossFadeLayer(painter, rect.adjusted(-expansion, -expansion, expansion, expansion), opacityPercent,
++                 [&](QPainter *p) { draw(p, prevState); },
++                 [&](QPainter *p) { draw(p, nextState); });
++}
++
++
+ Style::Style(bool useDark) : QCommonStyle()
+ {
+   connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget *now) {
+@@ -925,10 +951,9 @@
+     opacityTimer_->stop();
+   else
+   {
+-    if (animationOpacity_ <= 100 - OPACITY_STEP)
+-      animationOpacity_ += OPACITY_STEP;
+-    else
+-      animationOpacity_ = 100;
++    if (animationOpacity_ <= 0)
++      fadeStart_ = movingClock() - ANIMATION_FRAME;
++    animationOpacity_ = qBound(1, static_cast<int>((movingClock() - fadeStart_)*100/FADE_TIME), 100);
+     animatedWidget_->update();
+   }
+ }
+@@ -939,10 +964,9 @@
+     opacityTimerOut_->stop();
+   else
+   {
+-    if (animationOpacityOut_ <= 100 - OPACITY_STEP)
+-      animationOpacityOut_ += OPACITY_STEP;
+-    else
+-      animationOpacityOut_ = 100;
++    if (animationOpacityOut_ <= 0)
++      fadeStartOut_ = movingClock() - ANIMATION_FRAME;
++    animationOpacityOut_ = qBound(1, static_cast<int>((movingClock() - fadeStartOut_)*100/FADE_TIME), 100);
+     animatedWidgetOut_->update();
+   }
+ }
+@@ -3496,15 +3520,14 @@
+             else
+               animationOpacity_ = 100;
+           }
+-          else if (animationOpacity < 100)
+-            renderFrame(painter,option->rect,fspec,fspec.element+"-"+animationStartState);
+-          painter->save();
+-          painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+         }
+-        renderFrame(painter,option->rect,fspec,fspec.element+"-"+fStatus);
++        crossFadeStates(painter, option->rect, fspec.expansion, animate ? animationOpacity : 100,
++                        animationStartState, fStatus,
++          [&](QPainter *p, const QString &state) {
++            renderFrame(p,option->rect,fspec,fspec.element+"-"+state);
++          });
+         if (animate)
+         {
+-          painter->restore();
+           if (animationOpacity >= 100)
+           {
+             if (fStatus.startsWith(QLatin1String("normal")))
+@@ -3958,27 +3981,17 @@
+           else
+             animationOpacity_ = 100;
+         }
+-        else if (animationOpacity < 100)
+-        {
+-          renderFrame(painter,option->rect,fspec,fspec.element+"-"+animationStartState);
+-          if (!fillWidgetInterior)
+-            renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-"+animationStartState);
+-        }
+-        painter->save();
+-        painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+       }
+       /* force frame */
+-      renderFrame(painter,
+-                  /*isLibreoffice_ && !sbOpt ?
+-                    option->rect.adjusted(fspec.left,fspec.top,-fspec.right,-fspec.bottom) :*/
+-                    option->rect,
+-                  fspec,
+-                  fspec.element+"-"+leStatus);
+-      if (!fillWidgetInterior)
+-        renderInterior(painter,option->rect,fspec,ispec,ispec.element+"-"+leStatus);
++      crossFadeStates(painter, option->rect, fspec.expansion, animate ? animationOpacity : 100,
++                      animationStartState, leStatus,
++        [&](QPainter *p, const QString &state) {
++          renderFrame(p,option->rect,fspec,fspec.element+"-"+state);
++          if (!fillWidgetInterior)
++            renderInterior(p,option->rect,fspec,ispec,ispec.element+"-"+state);
++        });
+       if (animate)
+       {
+-        painter->restore();
+         if (animationOpacity >= 100)
+         {
+           if (leStatus.startsWith(QLatin1String("normal")))
+@@ -4821,32 +4834,24 @@
+             else
+               animationOpacity_ = 100;
+           }
+-          else if (animationOpacity < 100 && animatePanel)
+-          {
+-            _status = animationStartState;
+-            if (tspec_.combo_focus_rect)
+-              _status.replace(QLatin1String("pressed"), QLatin1String("normal"));
+-            if (!fillWidgetInterior)
+-              renderInterior(painter,r,fspec,ispec,ispec.element+"-"+_status);
+-            renderFrame(painter,r,fspec,fspec.element+"-"+_status);
+-          }
+-          if (animatePanel)
+-          {
+-            painter->save();
+-            painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+-          }
+         }
++        QString prevStatus(animationStartState);
+         _status = status;
+         if (tspec_.combo_focus_rect)
++        {
++          prevStatus.replace(QLatin1String("pressed"), QLatin1String("normal"));
+           _status.replace(QLatin1String("pressed"), QLatin1String("normal"));
+-        if (!fillWidgetInterior)
+-          renderInterior(painter,r,fspec,ispec,ispec.element+"-"+_status);
+-        renderFrame(painter,r,fspec,fspec.element+"-"+_status);
++        }
++        crossFadeStates(painter, r, fspec.expansion, animate && animatePanel ? animationOpacity : 100,
++                        prevStatus, _status,
++          [&](QPainter *p, const QString &state) {
++            if (!fillWidgetInterior)
++              renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++            renderFrame(p,r,fspec,fspec.element+"-"+state);
++          });
+ 
+         if (animate)
+         {
+-          if (animatePanel)
+-            painter->restore();
+           if (animationOpacity >= 100)
+           {
+             if (animatedWidget_ == widget)
+@@ -5014,29 +5019,23 @@
+           animationOpacity_ = 0;
+           opacityTimer_->start(ANIMATION_FRAME);
+         }
+-        if (animationOpacity_ < 100)
+-        {
+-          renderIndicator(painter,option->rect,fspec,dspec,
+-                                  dspec.element+"-close-"+animationStartState,option->direction);
+-        }
+-        painter->save();
+-        painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
+       }
+ 
+-      if (pseudoState)
+-      {
+-        if(!renderIndicator(painter,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction))
+-        { // the "toggledX" pseudo-state doesn't exist
+-          status = "toggled" + (isWidgetInactive(widget) ? "-inactive" : QString());
+-          renderIndicator(painter,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction);
+-        }
+-      }
+-      else
+-        renderIndicator(painter,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction);
++      crossFadeLayer(painter, option->rect, animate ? animationOpacity_ : 100,
++        [&](QPainter *p) {
++          renderIndicator(p,option->rect,fspec,dspec,dspec.element+"-close-"+animationStartState,option->direction);
++        },
++        [&](QPainter *p) {
++          if (!renderIndicator(p,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction)
++              && pseudoState)
++          { // the "toggledX" pseudo-state doesn't exist
++            status = "toggled" + (isWidgetInactive(widget) ? "-inactive" : QString());
++            renderIndicator(p,option->rect,fspec,dspec,dspec.element+"-close-"+status,option->direction);
++          }
++        });
+ 
+       if (animate)
+       {
+-          painter->restore();
+           if (animationOpacity_ >= 100)
+             styleObject->setProperty("_kv_state", status);
+       }
+@@ -9015,22 +9014,17 @@
+       bool animate(canAnimate && opacityTimer_->isActive());
+       if (animate)
+       {
+-        qreal opacity = painter->opacity();
+         if (animationStartState_ == sStatus)
+           animationOpacity_ = 100;
+-        else if (animationOpacity_ < 100)
+-        {
+-          renderFrame(painter,r,fspec,fspec.element+"-"+animationStartState_);
+-          renderInterior(painter,r,fspec,ispec,ispec.element+"-"+animationStartState_);
+-        }
+-        painter->save();
+-        painter->setOpacity(qMin(static_cast<qreal>(animationOpacity_)/100.0, opacity));
+       }
+-      renderFrame(painter,r,fspec,fspec.element+"-"+sStatus);
+-      renderInterior(painter,r,fspec,ispec,ispec.element+"-"+sStatus);
++      crossFadeStates(painter, r, fspec.expansion, animate ? animationOpacity_ : 100,
++                      animationStartState_, sStatus,
++        [&](QPainter *p, const QString &state) {
++          renderFrame(p,r,fspec,fspec.element+"-"+state);
++          renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++        });
+       if (animate)
+       {
+-        painter->restore();
+         if (animationOpacity_ >= 100)
+           animationStartState_ = sStatus;
+       }
+@@ -11555,21 +11549,16 @@
+               else
+                 animationOpacity_ = 100;
+             }
+-            else if (animationOpacity < 100)
+-            {
+-              renderFrame(painter,r,fspec,fspec.element+"-"+animationStartState);
+-              if (!fillWidgetInterior)
+-                renderInterior(painter,r,fspec,ispec,ispec.element+"-"+animationStartState);
+-            }
+-            painter->save();
+-            painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+           }
+-          renderFrame(painter,r,fspec,fspec.element+"-"+leStatus);
+-          if (!fillWidgetInterior)
+-            renderInterior(painter,r,fspec,ispec,ispec.element+"-"+leStatus);
++          crossFadeStates(painter, r, fspec.expansion, animate ? animationOpacity : 100,
++                          animationStartState, leStatus,
++            [&](QPainter *p, const QString &state) {
++              renderFrame(p,r,fspec,fspec.element+"-"+state);
++              if (!fillWidgetInterior)
++                renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++            });
+           if (animate)
+           {
+-            painter->restore();
+             if (animationOpacity >= 100)
+             {
+               if (leStatus.startsWith(QLatin1String("normal")))
+@@ -11970,67 +11959,56 @@
+                   else
+                     animationOpacity_ = 100;
+                 }
+-                else if (animationOpacity < 100)
+-                {
+-                  if (animatePanel)
+-                  {
+-                    _status = animationStartState;
+-                    if (tspec_.combo_focus_rect)
+-                      _status.replace(QLatin1String("pressed"), QLatin1String("normal"));
+-                    renderFrame(painter,r,fspec,fspec.element+"-"+_status);
+-                    if (!fillWidgetInterior)
+-                      renderInterior(painter,r,fspec,ispec,ispec.element+"-"+_status);
+-                  }
+-                  if (!drwaAsLineEdit && opt->editable)
++              }
++              QString prevStatus(animationStartState);
++              _status = status;
++              if (tspec_.combo_focus_rect)
++              {
++                prevStatus.replace(QLatin1String("pressed"), QLatin1String("normal"));
++                _status.replace(QLatin1String("pressed"), QLatin1String("normal"));
++              }
++              const bool hasEditPart = !drwaAsLineEdit && opt->editable;
++              auto drawPanel = [&](QPainter *p, const QString &state) {
++                renderFrame(p,r,fspec,fspec.element+"-"+state);
++                if (!fillWidgetInterior)
++                  renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++              };
++              const bool fades = animate && (animatePanel || hasEditPart);
++              crossFadeLayer(painter,
++                             (hasEditPart ? r.united(leOpt.rect) : r)
++                               .adjusted(-fspec.expansion, -fspec.expansion, fspec.expansion, fspec.expansion),
++                             fades ? animationOpacity : 100,
++                [&](QPainter *p) {
++                  drawPanel(p, animatePanel ? prevStatus : _status);
++                  if (hasEditPart)
+                   {
+                     if (!mouseAnimation)
+                       leOpt.state = State_Enabled | State_Active | State_HasFocus;
+                     else
+                       leOpt.state = opt->state & (State_Enabled);
+-                    drawComboLineEdit(&leOpt, painter, cb->lineEdit(), widget,
++                    drawComboLineEdit(&leOpt, p, cb->lineEdit(), widget, leGroup, fillWidgetInterior);
++                  }
++                },
++                [&](QPainter *p) {
++                  drawPanel(p, _status);
++                  if (hasEditPart)
++                  {
++                    leOpt.state = (opt->state & (State_Enabled | State_MouseOver | State_HasFocus))
++                                  | State_KeyboardFocusChange;
++                    if (libreoffice)
++                      p->restore();
++                    drawComboLineEdit(&leOpt, p, cb ? cb->lineEdit() : nullptr, widget,
+                                       leGroup, fillWidgetInterior);
++                    if (libreoffice)
++                    {
++                      p->save();
++                      p->setOpacity(0.5);
++                    }
+                   }
+-                }
+-                if (animatePanel)
+-                {
+-                  painter->save();
+-                  painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+-                }
+-              }
+-              _status = status;
+-              if (tspec_.combo_focus_rect)
+-                _status.replace(QLatin1String("pressed"), QLatin1String("normal"));
+-              renderFrame(painter,r,fspec,fspec.element+"-"+_status);
+-              if (!fillWidgetInterior)
+-                renderInterior(painter,r,fspec,ispec,ispec.element+"-"+_status);
+-
+-              /* draw the line-edit part */
+-              if (!drwaAsLineEdit && opt->editable)
+-              {
+-                leOpt.state = (opt->state & (State_Enabled | State_MouseOver | State_HasFocus))
+-                              | State_KeyboardFocusChange;
+-                if (animate && !animatePanel)
+-                {
+-                  painter->save();
+-                  painter->setOpacity(static_cast<qreal>(animationOpacity)/100.0);
+-                }
+-                if (libreoffice)
+-                  painter->restore();
+-                drawComboLineEdit(&leOpt, painter, cb ? cb->lineEdit() : nullptr, widget,
+-                                  leGroup, fillWidgetInterior);
+-                if (libreoffice)
+-                {
+-                  painter->save();
+-                  painter->setOpacity(0.5);
+-                }
+-                else if (animate && !animatePanel)
+-                  painter->restore();
+-              }
++                });
+ 
+               if (animate)
+               {
+-                if (animatePanel)
+-                  painter->restore();
+                 if (animationOpacity >= 100)
+                 {
+                   if (!mouseAnimation)
+@@ -12827,19 +12805,15 @@
+           {
+             if (animationStartState_ == status)
+               animationOpacity_ = 100;
+-            else if (animationOpacity_ < 100)
+-            {
+-              renderFrame(painter,r,fspec,fspec.element+"-"+animationStartState_);
+-              renderInterior(painter,r,fspec,ispec,ispec.element+"-"+animationStartState_);
+-            }
+-            painter->save();
+-            painter->setOpacity(static_cast<qreal>(animationOpacity_)/100.0);
+           }
+-          renderFrame(painter,r,fspec,fspec.element+"-"+status);
+-          renderInterior(painter,r,fspec,ispec,ispec.element+"-"+status);
++          crossFadeStates(painter, r, fspec.expansion, animate ? animationOpacity_ : 100,
++                          animationStartState_, status,
++            [&](QPainter *p, const QString &state) {
++              renderFrame(p,r,fspec,fspec.element+"-"+state);
++              renderInterior(p,r,fspec,ispec,ispec.element+"-"+state);
++            });
+           if (animate)
+           {
+-            painter->restore();
+             if (animationOpacity_ >= 100)
+               animationStartState_ = status;
+           }
+diff -ru a/Kvantum/style/qt5/Kvantum5.h b/Kvantum/style/qt5/Kvantum5.h
+--- a/Kvantum/style/qt5/Kvantum5.h
++++ b/Kvantum/style/qt5/Kvantum5.h
+@@ -34,7 +34,7 @@
+ 
+ // definitions shared by source files
+ #define SLIDER_TICK_SIZE 5 // 10 at most
+-#define ANIMATION_FRAME 40 // in ms
++#define ANIMATION_FRAME 4 // in ms, under one frame of a fast screen
+ 
+ QT_BEGIN_NAMESPACE
+ class QSvgRenderer;
+@@ -461,6 +461,7 @@
+ 
+     QTimer *opacityTimer_, *opacityTimerOut_;
+     mutable int animationOpacity_, animationOpacityOut_; // A value >= 100 stops state change animation.
++    qint64 fadeStart_ = 0, fadeStartOut_ = 0; // when the running fades began
+     /* The start state for state change animation */
+     mutable QString animationStartState_, animationStartStateOut_;
+     /* The widget whose state change is animated */

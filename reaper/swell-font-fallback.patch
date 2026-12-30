@@ -1,0 +1,81 @@
+diff --git a/WDL/swell/imports/fonts.imports b/WDL/swell/imports/fonts.imports
+index 296416b9..36b06fce 100644
+--- a/WDL/swell/imports/fonts.imports
++++ b/WDL/swell/imports/fonts.imports
+@@ -11,6 +11,9 @@ FT_Set_Char_Size
+ 
+ #ifdef SWELL_FONTCONFIG
+ "libfontconfig.so.1"
++FcCharSetAddChar
++FcCharSetCreate
++FcCharSetDestroy
+ FcConfigAppFontAddFile
+ FcConfigSubstitute
+ FcDefaultSubstitute
+@@ -20,6 +23,7 @@ FcFontSetDestroy
+ FcInitLoadConfigAndFonts
+ FcObjectSetBuild
+ FcObjectSetDestroy
++FcPatternAddCharSet
+ FcPatternAddInteger
+ FcPatternAddString
+ FcPatternCreate
+diff --git a/WDL/swell/swell-gdi-lice.cpp b/WDL/swell/swell-gdi-lice.cpp
+index 956d814c..c1e29510 100644
+--- a/WDL/swell/swell-gdi-lice.cpp
++++ b/WDL/swell/swell-gdi-lice.cpp
+@@ -1122,11 +1122,54 @@ static swell_glyph_cache::glyph *Load_Char(FT_Face face, int c, int flags)
+   return cache->get(face,c,flags);
+ }
+ 
++#ifdef SWELL_FONTCONFIG
++// asks fontconfig for a face that covers c and adds it to the fallback list
++static void add_fontconfig_fallback(int c)
++{
++  static WDL_IntKeyedArray<char> s_misses;
++  if (!s_fontconfig || s_misses.Get(c)) return;
++  s_misses.Insert(c,1);
++
++  FcPattern *pat = FcPatternCreate();
++  FcCharSet *cs = FcCharSetCreate();
++  if (pat && cs && FcCharSetAddChar(cs,c) && FcPatternAddCharSet(pat,FC_CHARSET,cs))
++  {
++    FcConfigSubstitute(s_fontconfig,pat,FcMatchPattern);
++    FcDefaultSubstitute(pat);
++    FcResult result;
++    FcPattern *hit = FcFontMatch(s_fontconfig,pat,&result);
++    FcChar8 *family = NULL;
++    if (hit && FcPatternGetString(hit,FC_FAMILY,0,&family) == FcResultMatch && family && *family)
++    {
++      HFONT f = CreateFont(-16,0,0,0,0,0,0,0,0,0,0,0,0,(const char *)family);
++      if (f && f->typedata && FT_Get_Char_Index((FT_Face)f->typedata,c)) s_glyph_font_fallbacks.Add(f);
++      else if (f) DeleteObject(f);
++    }
++    if (hit) FcPatternDestroy(hit);
++  }
++  if (cs) FcCharSetDestroy(cs);
++  if (pat) FcPatternDestroy(pat);
++}
++
++static bool fallbacks_cover(int c)
++{
++  for (int i = 0; i < s_glyph_font_fallbacks.GetSize(); i ++)
++  {
++    HGDIOBJ__ *p = s_glyph_font_fallbacks.Get(i);
++    if (p && p->typedata && FT_Get_Char_Index((FT_Face)p->typedata,c)) return true;
++  }
++  return false;
++}
++#endif
++
+ static swell_glyph_cache::glyph *Load_Char_Fallback(HGDIOBJ__ *srcfont, FT_Face face, int c, int flags)
+ {
+   if (!face || !FT_Get_Char_Index(face,c))
+   {
+     init_glyph_fallbacks();
++#ifdef SWELL_FONTCONFIG
++    if (!fallbacks_cover(c)) add_fontconfig_fallback(c);
++#endif
+     // try fallbacks
+     for (int i = 0; i < s_glyph_font_fallbacks.GetSize(); i ++)
+     {

@@ -6,7 +6,7 @@ Mavernix itself builds and runs on Arch's own packages. Some features of that br
 
 ## How it works
 
-Each folder is a complete package: a `PKGBUILD`, the patches, and the checks it runs on itself. They are Arch's own packages with a block added at the end of the `PKGBUILD`, from the line that starts with `pkgrel+=`. Everything above it is Arch's.
+Each folder is a complete package: a `PKGBUILD`, the patches, and the checks it runs on itself. They are Arch's own packages with a block added at the end of the `PKGBUILD`, from the line that starts with `pkgrel+=`. Everything above it is Arch's. `wine-tkg` is the exception: it holds patches for a Wine you build with wine-tkg, and a page of its own.
 
 The folders are copied here from the packages I run, after each one is built and installed. A change made only in this repository is overwritten by the next copy.
 
@@ -20,9 +20,12 @@ The folders are copied here from the packages I run, after each one is built and
 | `libadwaita` | Libadwaita programs keep their layout under the desktop theme | Their cards and lists lose it |
 | `xdg-utils` | Links and files open as a service of their own | A program such as Steam waits until the browser it opened is closed |
 | `kwi` | Tabs that join the title bar, and keys that send a text of their own | Kwi keeps its own tab bar |
+| `wine-tkg` | Windows programs get the desktop's title bars, menu bar, colours, font and text weight | They look and behave like stock Wine |
+| `reaper` | REAPER runs on Wayland itself, with its menus in the menu bar | It runs through X11 |
+| `gimp` | The start-up window draws its text cleanly inside the theme's frame | Old letters stay behind the new ones |
 | `qt6-base` | Sharp Qt windows on a display scaled below 1, and side bar selections that follow the theme | Qt programs look softer at such a scale |
 
-A good start is `wlroots0.20`, `wayfire` and `kvantum`. Leave `qt6-base` for last. It takes about an hour to build.
+A good start is `wlroots0.20`, `wayfire` and `kvantum`. Leave `qt6-base` and `wine-tkg` for last. They take about an hour or more to build.
 
 ## Requirements
 

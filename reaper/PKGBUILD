@@ -1,0 +1,114 @@
+# Maintainer: David Runge <dvzrv@archlinux.org>
+
+pkgname=reaper
+pkgver=7.86
+pkgrel=1
+pkgdesc="A complete digital audio production application for computers"
+arch=(
+  aarch64
+  x86_64
+)
+url="https://reaper.fm"
+license=(LicenseRef-EULA)
+groups=(pro-audio)
+depends=(
+  alsa-lib libasound.so
+  fontconfig
+  libgcc
+  libstdc++
+  glibc
+  hicolor-icon-theme
+  libglvnd
+  libx11
+  libxi
+)
+makedepends=(
+  xdg-utils
+)
+optdepends=(
+  'ffmpeg: for video rendering'
+  'jack: for JACK support'
+  'pulseaudio: for PulseAudio support'
+  'python: for Python plugins'
+  'reapack: for managing reaper plugins'
+  'sws: for the SWS/S&M plugin extension'
+)
+provides=(
+  clap-host
+  lv2-host
+  vst-host
+  vst3-host
+)
+options=(!debug)
+source=(redistribution.eml)
+source_x86_64=(
+  https://reaper.fm/files/${pkgver::1}.x/reaper${pkgver//.}_linux_x86_64.tar.xz
+)
+source_aarch64=(
+  https://reaper.fm/files/${pkgver::1}.x/reaper${pkgver//.}_linux_aarch64.tar.xz
+)
+sha512sums=('a2746fa0b847dbd587f24983569b01120f4706306242223c8857360219569d965df8c25c98f31d68140eb66d7458384653b5b042f7433a84957a990d8e587d92')
+sha512sums_aarch64=('225750a406b15ba27a6223d7874717cf77895379399bb8b7c6b0856297ac22cd0b45f6fb61aeb4c5c09263af070224e1a320f1c64e10103ad037b64b16bde171')
+sha512sums_x86_64=('0c04d2bf5eeacb9e68d60f6c7893b1b4c72130aab07d6486ce577d5b3aa2869233f96e39f661286ef0c56a947febbca96abaef0347d7c29d532ede6f0a88ae98')
+b2sums=('ddbf47cb04ad9e9fb937b09a0ea0c88d4416ceaabc4e420750ff9303447a50a323060f018bd9f52907a1a5e4ea3ebe685eb336d1b6f4bbbc89a12e2370be8728')
+b2sums_aarch64=('c1f56419d8f902314f728f01b0fd92d2a33f266c84306fd36a148813308621fd5b2b1e2744d56323a5d8fefa9781199b3c7985aa0e351f5878c55ae0adf35861')
+b2sums_x86_64=('9fed1625576019cabdb7163595979be2a45dd2450f5791159b334a766a9bc05b664d8dd51c5c48a341ab4bdcf45787b6ad3a6dd9799b0c973465ce36d96ac750')
+
+package() {
+  cd ${pkgname}_linux_$CARCH
+  XDG_DATA_HOME="$srcdir/xdg/" ./install-reaper.sh --install "$pkgdir/usr/lib" --integrate-user-desktop
+  # remove unneeded uninstallation script
+  rm -v "$pkgdir/usr/lib/${pkgname^^}/uninstall-reaper.sh"
+
+  # strip $pkgdir from XDG desktop Exec line
+  sed -e "s|$pkgdir||g" -i "$srcdir/xdg/applications/"*.desktop
+  # install only required files for XDG integration
+  install -vDm 644 "$srcdir/xdg/applications/"*.desktop -t "$pkgdir/usr/share/applications/"
+  install -vDm 644 "$srcdir/xdg/mime/packages/"*.xml -t "$pkgdir/usr/share/mime/packages/"
+  install -vDm 644 "$srcdir/xdg/icons/hicolor/256x256/apps/"*.png -t "$pkgdir/usr/share/icons/hicolor/256x256/apps/"
+
+  # add convenience symlink to PATH
+  install -vdm 755 "$pkgdir/usr/bin"
+  ln -sv /usr/lib/${pkgname^^}/$pkgname "$pkgdir/usr/bin/$pkgname"
+
+  # install EULA and redistribution allowance
+  install -vDm 644 "$pkgdir/usr/lib/${pkgname^^}/EULA.txt" -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -vDm 644 "$srcdir/redistribution.eml" -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
+
+# Local patch: native Wayland libSwell from WDL pull request 40 at dedd6362, pinned
+pkgrel+=.94
+provides+=(reaper-wayland)
+makedepends+=(git wayland-protocols)
+depends+=(cairo glib2 gtk3 libdecor libdrm libepoxy libxcb libxkbcommon wayland xcb-util-image xcb-util-keysyms
+  xcb-util-renderutil xcb-util-wm xorg-xwayland)
+source+=("wdl-wayland::git+https://github.com/zx2c4/WDL-wayland.git#commit=dedd6362a199b677e1dc7877123816d6bdedd424"
+  swell-check.c swell-font-fallback.patch)
+sha512sums+=(d23272f40cfd2b11d1aef8d0e7b11a0965dfe64820252f11d398f04aab14fdf5ffcb5947bcc77e8dbea978a6e2b89b48bf05cc411fa954b3d24880d2cbb947e8
+             bf0c697924d8ed4df7166b330839d59f5e9a338999a83db566f4c183ff960dd802c82d0380955860fb310150ac0620280e525a17863f5670107b705ea1b15fd6
+             eb4230fc87c449f1376757f667b656b0f143a7cc2158fa822d3f3151f392c01949d072cb7d5313e569f5e86708b74387241f0ab81f20fc574d4c18e1d31501b9)
+b2sums+=(44f331c9cc285cdee199a821be6e5ed864349d4cd47081ba1ec5f62acc22563405fa71cdf3c6c528aa27d78bd6d83bf1cc64a365e7e888f74dc485b5d31a5faa
+         8efa6b342accffaec4e4b96c780c3b354b5ea14cf25cf42066a119f163fa25dcea9848a2af2a341da4e5522e58ad395756115ae13a491c45845813778803b86e
+         393a719232223212725df5ea9da7ae1845d9e18a63e0015c5838ee486c061d5a283ae1a7d60612cf135e70aeebb4b1cfaba11a0fbb978e66d0354595cab8a65e)
+# characters the ui font lacks come from whatever font fontconfig picks for them
+prepare() {
+  patch -d "$srcdir/wdl-wayland" -p1 < "$srcdir/swell-font-fallback.patch"
+}
+build() {
+  make -C "$srcdir/wdl-wayland/WDL/swell" WAYLAND=1
+  cc -o "$srcdir/swell-check" "$srcdir/swell-check.c" -ldl
+}
+check() {
+  local lib="$srcdir/wdl-wayland/WDL/swell/libSwell.so"
+  grep -c SWELL_WAYLAND_RENDERER "$lib" >/dev/null || { echo "[swell-check] result=fail reason=no_wayland_backend"; return 1; }
+  "$srcdir/swell-check" "$lib"
+}
+eval "_orig_$(declare -f package)"
+package() {
+  _orig_package
+  install -vDm 755 "$srcdir/wdl-wayland/WDL/swell/libSwell.so" "$pkgdir/usr/lib/REAPER/libSwell.so"
+  # reaper takes media files on its command line, so it belongs in open with for them
+  local entry="$pkgdir/usr/share/applications/cockos-reaper.desktop"
+  sed -i '/^MimeType=/{s/;*$/;/;s|$|audio/wav;audio/x-wav;audio/vnd.wave;audio/aiff;audio/x-aiff;audio/flac;audio/x-flac;audio/mpeg;audio/x-mp3;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/x-opus+ogg;audio/x-wavpack;audio/midi;audio/x-midi;|}' "$entry"
+  grep -c '^MimeType=.*audio/flac;' "$entry" >/dev/null
+}

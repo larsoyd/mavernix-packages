@@ -19,3 +19,12 @@ keeps its layout. The other five fix what the merge request misses:
 
 The package adds only the header and three symbols to `libwlroots-0.20.so` and
 provides `wlroots0.20-fifo-v1`, which the patched Wayfire depends on.
+
+## `wlroots-cancel-refused-copy.patch`
+
+wlroots refuses a copy whose input serial is older than the current clipboard's, or was never given to that
+program, and told nobody. The program went on as the clipboard's owner, and Qt then pasted its own old text
+after every later copy from elsewhere. A refused source is now cancelled, for the clipboard and the primary
+selection. A program that repeats its current copy with an old serial keeps it.
+
+`refused-copy-check.c` runs a client against the built library and checks each case.

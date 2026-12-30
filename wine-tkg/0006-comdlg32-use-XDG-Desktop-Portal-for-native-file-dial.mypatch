@@ -1,0 +1,129 @@
+From 87ee35329b16651a048151beb1c5d17a85b204e2 Mon Sep 17 00:00:00 2001
+From: Alexander Wilms <f.alexander.wilms@outlook.com>
+Date: Sat, 28 Mar 2026 14:13:03 -0300
+Subject: [PATCH 6/7] comdlg32: use XDG Desktop Portal for native file dialogs
+
+Add XDG Desktop Portal integration for Wine file dialogs via D-Bus,
+routing IFileDialog, GetOpenFileNameW/A, GetSaveFileNameW/A and
+SHBrowseForFolderW through the portal when compatible.
+
+Adds a combobox in winecfg (Desktop Integration tab) to select the
+portal policy: auto / always / never. The WINE_FORCE_PORTAL=1 env var
+can also be used to force portal use.
+
+Based on Wine MR !10060 by Alexander Wilms.
+---
+ dlls/comdlg32/Makefile.in   |    6 +-
+ dlls/comdlg32/cdlg32.c      |    4 +
+ dlls/comdlg32/filedlg.c     |  676 +++++++++++++++++++-
+ dlls/comdlg32/itemdlg.c     |  703 +++++++++++++++++++++
+ dlls/comdlg32/portal_dbus.c | 1172 +++++++++++++++++++++++++++++++++++
+ dlls/comdlg32/unixlib.c     |   68 ++
+ dlls/comdlg32/unixlib.h     |   61 ++
+ dlls/shell32/brsfolder.c    |  137 ++++
+ include/Makefile.in         |    1 +
+ include/wine/appdefaults.h  |   77 +++
+ programs/winecfg/resource.h |    6 +
+ programs/winecfg/theme.c    |  185 +++++-
+ programs/winecfg/winecfg.rc |   51 +-
+ 13 files changed, 3079 insertions(+), 68 deletions(-)
+ create mode 100644 dlls/comdlg32/portal_dbus.c
+ create mode 100644 dlls/comdlg32/unixlib.c
+ create mode 100644 dlls/comdlg32/unixlib.h
+ create mode 100644 include/wine/appdefaults.h
+
+diff --git a/include/Makefile.in b/include/Makefile.in
+index fcf8011a..248c60ed 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1105,6 +1105,7 @@ SOURCES = \
+ 	windowscontracts.idl \
+ 	windowsx.h \
+ 	wine/afd.h \
++	wine/appdefaults.h \
+ 	wine/asm.h \
+ 	wine/atsvc.idl \
+ 	wine/condrv.h \
+diff --git a/include/wine/appdefaults.h b/include/wine/appdefaults.h
+new file mode 100644
+index 00000000..1ab9bded
+--- /dev/null
++++ b/include/wine/appdefaults.h
+@@ -0,0 +1,77 @@
++#ifndef __WINE_APPDEFAULTS_H
++#define __WINE_APPDEFAULTS_H
++
++static inline BOOL wine_get_appdefaults_reg_sz(const WCHAR *section, const WCHAR *name,
++                                               WCHAR *buffer, DWORD size)
++{
++    static const WCHAR appdefaultsW[] = L"Software\\Wine\\AppDefaults";
++    static const WCHAR wineW[] = L"Software\\Wine\\";
++    HKEY defkey = 0, appkey = 0, tmpkey;
++    WCHAR keypath[MAX_PATH + 64];
++    WCHAR appname[MAX_PATH + 1], *p1, *p2, *p;
++    DWORD len, type;
++    BOOL found = FALSE;
++
++    if (!section || !name || !buffer || size < sizeof(WCHAR)) return FALSE;
++    buffer[0] = 0;
++
++    lstrcpyW(keypath, wineW);
++    if (lstrlenW(keypath) + lstrlenW(section) < ARRAY_SIZE(keypath))
++    {
++        lstrcatW(keypath, section);
++        if (RegOpenKeyW(HKEY_CURRENT_USER, keypath, &defkey)) defkey = 0;
++    }
++
++    if (!RegOpenKeyW(HKEY_CURRENT_USER, appdefaultsW, &tmpkey))
++    {
++        len = GetModuleFileNameW(NULL, appname, ARRAY_SIZE(appname));
++        if (len && len < ARRAY_SIZE(appname))
++        {
++            p1 = wcsrchr(appname, '\\');
++            p2 = wcsrchr(appname, '/');
++            p = p1;
++            if (p2 && (!p || p2 > p)) p = p2;
++            if (p) p++;
++            else p = appname;
++
++            if (lstrlenW(p) + 1 + lstrlenW(section) < ARRAY_SIZE(keypath))
++            {
++                lstrcpyW(keypath, p);
++                lstrcatW(keypath, L"\\");
++                lstrcatW(keypath, section);
++                if (RegOpenKeyW(tmpkey, keypath, &appkey)) appkey = 0;
++            }
++        }
++        RegCloseKey(tmpkey);
++    }
++
++    if (appkey)
++    {
++        len = size;
++        if (!RegQueryValueExW(appkey, name, 0, &type, (BYTE *)buffer, &len) &&
++            (type == REG_SZ || type == REG_EXPAND_SZ))
++            found = TRUE;
++    }
++
++    if (!found && defkey)
++    {
++        len = size;
++        if (!RegQueryValueExW(defkey, name, 0, &type, (BYTE *)buffer, &len) &&
++            (type == REG_SZ || type == REG_EXPAND_SZ))
++            found = TRUE;
++    }
++
++    if (found)
++    {
++        if (len > size - sizeof(WCHAR)) len = size - sizeof(WCHAR);
++        buffer[len / sizeof(WCHAR)] = 0;
++    }
++    else
++        buffer[0] = 0;
++
++    if (appkey) RegCloseKey(appkey);
++    if (defkey) RegCloseKey(defkey);
++    return found;
++}
++
++#endif /* __WINE_APPDEFAULTS_H */

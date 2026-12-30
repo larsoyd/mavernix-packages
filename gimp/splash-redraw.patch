@@ -1,0 +1,22 @@
+--- a/app/gui/splash.c
++++ b/app/gui/splash.c
+@@ -378,9 +378,16 @@
+   gdk_rectangle_union (&expose, &prev_expose, &expose);
+ 
+   if (expose.width > 0 && expose.height > 0)
+-    gtk_widget_queue_draw_area (splash->area,
+-                                expose.x, expose.y,
+-                                expose.width, expose.height);
++    {
++      GtkAllocation allocation;
++
++      /* gtk takes a windowless widget's redraw area in its window's coordinates */
++      gtk_widget_get_allocation (splash->area, &allocation);
++      gtk_widget_queue_draw_area (splash->area,
++                                  allocation.x + expose.x,
++                                  allocation.y + expose.y,
++                                  expose.width, expose.height);
++    }
+ 
+   prev_expose = expose;
+ 

@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Fri, 20 Nov 2026 17:00:00 +0100
+Subject: [PATCH] win32u: draw text like cairo and Qt when fontconfig asks for
+ slight hinting
+
+With fontconfig's hintstyle set to slight, load glyphs in the autohinter's
+light mode, where FREETYPE_PROPERTIES stem darkening applies, and blend
+antialiased coverage linearly instead of through the Windows grayscale ramp.
+Text in Wine programs then has the weight it has in GTK and Qt programs on
+the same desktop. Any other hint style keeps the existing rendering.
+---
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -1169,6 +1169,17 @@
+     return aa_flags;
+ }
+ 
++/* fontconfig's slight hinting asks for text as cairo and Qt draw it: the autohinter's light mode,
++ * where stem darkening applies, and coverage blended linearly */
++static BOOL parse_hint_pattern( FcPattern *pattern, BOOL *light )
++{
++    int style;
++
++    if (pFcPatternGetInteger( pattern, FC_HINT_STYLE, 0, &style ) != FcResultMatch) return FALSE;
++    *light = style == FC_HINT_SLIGHT;
++    return TRUE;
++}
++
+ static FcPattern *create_family_pattern( const char *name, FcPattern **cached )
+ {
+     FcPattern *ret = NULL, *tmp, *pattern;
+@@ -1275,19 +1286,23 @@
+     if (pFcInit())
+     {
+         FcPattern *pattern = pFcPatternCreate();
++        BOOL found_hint;
++
+         pFcConfigSubstitute( NULL, pattern, FcMatchFont );
+         default_aa_flags = parse_aa_pattern( pattern );
++        found_hint = parse_hint_pattern( pattern, &light_text_rendering );
+         pFcPatternDestroy( pattern );
+ 
+-        if (!default_aa_flags)
++        if (!default_aa_flags || !found_hint)
+         {
+             FcPattern *pattern = pFcPatternCreate();
+             pFcConfigSubstitute( NULL, pattern, FcMatchPattern );
+-            default_aa_flags = parse_aa_pattern( pattern );
++            if (!default_aa_flags) default_aa_flags = parse_aa_pattern( pattern );
++            if (!found_hint) parse_hint_pattern( pattern, &light_text_rendering );
+             pFcPatternDestroy( pattern );
+         }
+ 
+-        TRACE( "enabled, default flags = %x\n", default_aa_flags );
++        TRACE( "enabled, default flags = %x light text %d\n", default_aa_flags, light_text_rendering );
+         fontconfig_enabled = TRUE;
+     }
+ }
+@@ -3076,11 +3091,11 @@
+     case GGO_GRAY4_BITMAP:
+     case GGO_GRAY8_BITMAP:
+     case WINE_GGO_GRAY16_BITMAP:
+-        load_flags |= FT_LOAD_TARGET_NORMAL;
++        load_flags |= light_text_rendering ? FT_LOAD_TARGET_LIGHT : FT_LOAD_TARGET_NORMAL;
+         break;
+     case WINE_GGO_HRGB_BITMAP:
+     case WINE_GGO_HBGR_BITMAP:
+-        load_flags |= FT_LOAD_TARGET_LCD;
++        load_flags |= light_text_rendering ? FT_LOAD_TARGET_LIGHT : FT_LOAD_TARGET_LCD;
+         break;
+     case WINE_GGO_VRGB_BITMAP:
+     case WINE_GGO_VBGR_BITMAP:
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -195,6 +195,7 @@
+ static UINT subpixel_orientation = GGO_GRAY4_BITMAP;
+ static BOOL antialias_fakes = TRUE;
+ static struct font_gamma_ramp font_gamma_ramp;
++BOOL light_text_rendering;
+ 
+ static void add_face_to_cache( struct gdi_font_face *face );
+ static void remove_face_from_cache( struct gdi_font_face *face );
+diff --git a/dlls/win32u/ntgdi_private.h b/dlls/win32u/ntgdi_private.h
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -157,6 +157,7 @@
+ 
+ /* brush.c */
+ extern HBRUSH create_brush( const LOGBRUSH *brush );
++extern BOOL light_text_rendering;
+ extern BOOL store_brush_pattern( LOGBRUSH *brush, struct brush_pattern *pattern );
+ extern void free_brush_pattern( struct brush_pattern *pattern );
+ 
+diff --git a/dlls/win32u/dibdrv/graphics.c b/dlls/win32u/dibdrv/graphics.c
+--- a/dlls/win32u/dibdrv/graphics.c
++++ b/dlls/win32u/dibdrv/graphics.c
+@@ -499,10 +499,21 @@
+    side of the inequality we lie.
+ */
+ 
++static const BYTE linear_ramp[17] =
++{
++    0,    0x10, 0x20, 0x30,
++    0x40, 0x50, 0x60, 0x70,
++    0x80, 0x8f, 0x9f, 0xaf,
++    0xbf, 0xcf, 0xdf, 0xef,
++    0xff
++};
++
+ static inline void get_range( BYTE aa, DWORD text_comp, BYTE *min_comp, BYTE *max_comp )
+ {
+-    *min_comp = (ramp[aa] * text_comp) / 0xff;
+-    *max_comp = ramp[16 - aa] + ((0xff - ramp[16 - aa]) * text_comp) / 0xff;
++    const BYTE *levels = light_text_rendering ? linear_ramp : ramp;
++
++    *min_comp = (levels[aa] * text_comp) / 0xff;
++    *max_comp = levels[16 - aa] + ((0xff - levels[16 - aa]) * text_comp) / 0xff;
+ }
+ 
+ static inline void get_aa_ranges( COLORREF col, struct intensity_range intensities[17] )
+-- 
+2.56.1

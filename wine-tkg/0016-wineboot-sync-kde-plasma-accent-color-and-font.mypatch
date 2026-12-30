@@ -1,0 +1,1208 @@
+From b8ec2180cfa445e227dd4f0e36094462b7c567c8 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Mon, 24 Aug 2026 04:58:21 +0200
+Subject: [PATCH] wineboot: sync accent color and font from the KDE Plasma
+ desktop theme
+
+Query the host KDE Plasma desktop (via org.freedesktop.portal.Settings
+over D-Bus, falling back to parsing ~/.config/kdeglobals directly) for
+its primary accent color and UI font once per wineboot session, and
+apply them via SetSysColors()/SPI_SETNONCLIENTMETRICS so Win32 GUI
+apps look native without manual winecfg theming.
+
+Gated to KDE Plasma sessions only (XDG_CURRENT_DESKTOP/KDE_FULL_SESSION),
+with an opt-out/opt-in winecfg Desktop Integration control
+(HKCU\Software\Wine\Desktop\ThemeSync = auto/always/never,
+WINE_THEME_SYNC env override) mirroring the existing FileDialogPortal
+control. Best-effort: any lookup failure silently leaves Wine's
+existing colors/fonts untouched.
+---
+diff --git a/programs/wineboot/Makefile.in b/programs/wineboot/Makefile.in
+index 2d3b4dc2bde..509c9ab93fe 100644
+--- a/programs/wineboot/Makefile.in
++++ b/programs/wineboot/Makefile.in
+@@ -1,12 +1,18 @@
+ MODULE    = wineboot.exe
+ IMPORTS   = uuid rpcrt4 advapi32 ws2_32 kernelbase
+ DELAYIMPORTS = shell32 shlwapi version user32 gdi32 setupapi newdev wininet
+ ENABLE_ARCHS = $(HOST_ARCH)
++UNIXLIB   = wineboot.so
++UNIX_CFLAGS = $(DBUS_CFLAGS)
+ 
+ EXTRADLLFLAGS = -mconsole
+ 
+ SOURCES = \
+ 	shutdown.c \
++	theme_parse.c \
++	theme_sync.c \
++	theme_sync_unix.c \
++	unixlib.c \
+ 	wineboot.c \
+ 	wineboot.man.in \
+ 	wineboot.rc
+diff --git a/programs/wineboot/theme_parse.c b/programs/wineboot/theme_parse.c
+new file mode 100644
+index 0000000..b711639
+--- /dev/null
++++ b/programs/wineboot/theme_parse.c
+@@ -0,0 +1,286 @@
++/*
++ * KDE Plasma theme text parsing (kdeglobals INI, Qt font descriptors)
++ *
++ * Copyright 2026 Wine Project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "theme_parse.h"
++
++static const char *skip_ws( const char *p, const char *end )
++{
++    while (p < end && (*p == ' ' || *p == '\t')) p++;
++    return p;
++}
++
++static const char *rtrim_end( const char *start, const char *end )
++{
++    while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) end--;
++    return end;
++}
++
++/* Iterates one line at a time over ini_text without modifying it. *cursor is
++ * advanced past the returned line (and its newline) on each call; pass a
++ * pointer initialized to ini_text before the first call. Returns 0 once
++ * there are no more lines. */
++static int next_line( const char **cursor, const char *text_end, const char **line_start, const char **line_end )
++{
++    const char *p = *cursor;
++    const char *nl;
++
++    if (p >= text_end) return 0;
++
++    nl = memchr( p, '\n', (size_t)(text_end - p) );
++    *line_start = p;
++    *line_end = rtrim_end( p, nl ? nl : text_end );
++    *cursor = nl ? nl + 1 : text_end;
++    return 1;
++}
++
++static int section_matches( const char *line_start, const char *line_end, const char *name )
++{
++    size_t name_len = strlen( name );
++    const char *inner_start, *inner_end;
++
++    if (line_start >= line_end || *line_start != '[') return 0;
++    inner_start = line_start + 1;
++    inner_end = line_end - 1;
++    if (inner_end < inner_start || *inner_end != ']') return 0;
++
++    return (size_t)(inner_end - inner_start) == name_len && !memcmp( inner_start, name, name_len );
++}
++
++/* If line is "key = value" (KDE allows optional spaces around '='), and key
++ * matches, returns a pointer to the trimmed value and its length. Otherwise
++ * returns NULL. */
++static const char *match_key( const char *line_start, const char *line_end, const char *key,
++                               const char **value_end )
++{
++    size_t key_len = strlen( key );
++    const char *eq, *key_end, *value_start;
++
++    eq = memchr( line_start, '=', (size_t)(line_end - line_start) );
++    if (!eq) return NULL;
++
++    key_end = rtrim_end( line_start, eq );
++    if ((size_t)(key_end - line_start) != key_len || memcmp( line_start, key, key_len )) return NULL;
++
++    value_start = skip_ws( eq + 1, line_end );
++    *value_end = line_end;
++    return value_start;
++}
++
++/* Parses "r,g,b" (decimal, optional surrounding spaces per component) into
++ * three 0-255 bytes. Returns 1 on success. */
++static int parse_rgb_triplet( const char *value, const char *value_end, unsigned char *r, unsigned char *g, unsigned char *b )
++{
++    long components[3];
++    int i;
++    const char *p = value;
++
++    for (i = 0; i < 3; i++)
++    {
++        char *num_end;
++        long v;
++
++        p = skip_ws( p, value_end );
++        if (p >= value_end) return 0;
++
++        v = strtol( p, &num_end, 10 );
++        if (num_end == p) return 0;
++        components[i] = v;
++
++        p = skip_ws( num_end, value_end );
++        if (i < 2)
++        {
++            if (p >= value_end || *p != ',') return 0;
++            p++;
++        }
++    }
++
++    for (i = 0; i < 3; i++) if (components[i] < 0 || components[i] > 255) return 0;
++
++    *r = (unsigned char)components[0];
++    *g = (unsigned char)components[1];
++    *b = (unsigned char)components[2];
++    return 1;
++}
++
++static int find_value_in_section( const char *ini_text, const char *section, const char *key,
++                                   const char **out_value, const char **out_value_end )
++{
++    const char *cursor = ini_text;
++    const char *text_end = ini_text + strlen( ini_text );
++    const char *line_start, *line_end;
++    int in_section = 0;
++
++    while (next_line( &cursor, text_end, &line_start, &line_end ))
++    {
++        if (line_start < line_end && *line_start == '[')
++        {
++            in_section = section_matches( line_start, line_end, section );
++            continue;
++        }
++        if (!in_section) continue;
++
++        {
++            const char *value_end;
++            const char *value = match_key( line_start, line_end, key, &value_end );
++            if (value)
++            {
++                *out_value = value;
++                *out_value_end = value_end;
++                return 1;
++            }
++        }
++    }
++    return 0;
++}
++
++int theme_parse_kdeglobals_rgb( const char *ini_text, const char *section, const char *key,
++                                 unsigned char *r, unsigned char *g, unsigned char *b )
++{
++    const char *value, *value_end;
++
++    if (!ini_text || !section || !key) return 0;
++    if (!find_value_in_section( ini_text, section, key, &value, &value_end )) return 0;
++    return parse_rgb_triplet( value, value_end, r, g, b );
++}
++
++int theme_parse_kdeglobals_accent( const char *ini_text, unsigned char *r, unsigned char *g, unsigned char *b )
++{
++    if (theme_parse_kdeglobals_rgb( ini_text, "General", "AccentColor", r, g, b )) return 1;
++    if (theme_parse_kdeglobals_rgb( ini_text, "Colors:Selection", "BackgroundNormal", r, g, b )) return 1;
++    return 0;
++}
++
++/* Rec. 601 luma, integer arithmetic scaled by 1000 to avoid floating point
++ * for a decision this coarse. */
++int theme_parse_is_dark_rgb( unsigned char r, unsigned char g, unsigned char b )
++{
++    int luma = 299 * r + 587 * g + 114 * b; /* out of 255000 */
++    return luma < 127500;
++}
++
++static unsigned char clamp_channel( int v )
++{
++    if (v < 0) return 0;
++    if (v > 255) return 255;
++    return (unsigned char)v;
++}
++
++void theme_parse_shade_rgb( unsigned char r, unsigned char g, unsigned char b, int delta,
++                             unsigned char *out_r, unsigned char *out_g, unsigned char *out_b )
++{
++    *out_r = clamp_channel( (int)r + delta );
++    *out_g = clamp_channel( (int)g + delta );
++    *out_b = clamp_channel( (int)b + delta );
++}
++
++void theme_parse_blend_rgb( unsigned char r1, unsigned char g1, unsigned char b1,
++                             unsigned char r2, unsigned char g2, unsigned char b2,
++                             unsigned char *out_r, unsigned char *out_g, unsigned char *out_b )
++{
++    *out_r = (unsigned char)(((int)r1 + r2) / 2);
++    *out_g = (unsigned char)(((int)g1 + g2) / 2);
++    *out_b = (unsigned char)(((int)b1 + b2) / 2);
++}
++
++/* Splits value[0..value_end) on ',' into up to max_fields slices, writing
++ * (start,len) pairs into fields[]/field_lens[]. Returns the field count. */
++static int split_fields( const char *value, const char *value_end, const char **fields, size_t *field_lens, int max_fields )
++{
++    int count = 0;
++    const char *p = value;
++
++    while (count < max_fields)
++    {
++        const char *comma = memchr( p, ',', (size_t)(value_end - p) );
++        const char *field_end = comma ? comma : value_end;
++
++        fields[count] = p;
++        field_lens[count] = (size_t)(field_end - p);
++        count++;
++
++        if (!comma) break;
++        p = comma + 1;
++    }
++    return count;
++}
++
++int theme_parse_kdeglobals_font( const char *ini_text, const char *section, const char *key,
++                                  char *family_buf, size_t family_buf_size, double *point_size )
++{
++    const char *value, *value_end;
++    const char *fields[3];
++    size_t field_lens[3];
++    int field_count;
++    double parsed_point_size, parsed_pixel_size;
++    char numbuf[32];
++
++    if (!ini_text || !section || !key || !family_buf || family_buf_size == 0 || !point_size) return 0;
++    if (!find_value_in_section( ini_text, section, key, &value, &value_end )) return 0;
++
++    /* Family,pointSize,pixelSize,... - need at least the first 3 fields. */
++    field_count = split_fields( value, value_end, fields, field_lens, 3 );
++    if (field_count < 3 || field_lens[0] == 0) return 0;
++
++    {
++        size_t copy_len = field_lens[0] < family_buf_size - 1 ? field_lens[0] : family_buf_size - 1;
++        memcpy( family_buf, fields[0], copy_len );
++        family_buf[copy_len] = 0;
++    }
++
++    if (field_lens[1] >= sizeof(numbuf) || field_lens[2] >= sizeof(numbuf)) return 0;
++
++    memcpy( numbuf, fields[1], field_lens[1] );
++    numbuf[field_lens[1]] = 0;
++    parsed_point_size = strtod( numbuf, NULL );
++
++    memcpy( numbuf, fields[2], field_lens[2] );
++    numbuf[field_lens[2]] = 0;
++    parsed_pixel_size = strtod( numbuf, NULL );
++
++    if (parsed_point_size > 0)
++    {
++        *point_size = parsed_point_size;
++        return 1;
++    }
++    if (parsed_pixel_size > 0)
++    {
++        *point_size = parsed_pixel_size * 72.0 / 96.0;
++        return 1;
++    }
++    return 0;
++}
++
++unsigned char theme_parse_float_to_byte( double v )
++{
++    double scaled;
++
++    if (v <= 0.0) return 0;
++    if (v >= 1.0) return 255;
++
++    scaled = v * 255.0 + 0.5;
++    return (unsigned char)scaled;
++}
+diff --git a/programs/wineboot/theme_parse.h b/programs/wineboot/theme_parse.h
+new file mode 100644
+index 0000000..bab1ced
+--- /dev/null
++++ b/programs/wineboot/theme_parse.h
+@@ -0,0 +1,82 @@
++/*
++ * KDE Plasma theme text parsing (kdeglobals INI, Qt font descriptors)
++ *
++ * Copyright 2026 Wine Project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef THEME_PARSE_H
++#define THEME_PARSE_H
++
++#include <stddef.h>
++
++/* Parses a kdeglobals INI text buffer for the desktop's primary/accent
++ * color. Tries "[General] AccentColor=r,g,b" (Plasma 6) first, then falls
++ * back to "[Colors:Selection] BackgroundNormal=r,g,b" (Plasma 5, or Plasma 6
++ * with the separate accent-color feature left off). Returns 1 and fills
++ * r, g and b (0-255) on success, 0 if neither key is present or parses. */
++int theme_parse_kdeglobals_accent( const char *ini_text, unsigned char *r, unsigned char *g, unsigned char *b );
++
++/* Parses "[section] key=r,g,b" from a kdeglobals INI text buffer into an
++ * arbitrary 0-255 RGB triplet - the general-purpose form that
++ * theme_parse_kdeglobals_accent() is itself built on. Used for the window
++ * and button color pairs ([Colors:Window]/[Colors:Button]
++ * BackgroundNormal/ForegroundNormal) that classic (non-uxtheme) Win32
++ * controls actually paint with, which is what needs to reflect the desktop's
++ * real light/dark colors for windows to look native rather than just
++ * accent-tinted on top of Wine's stock light palette. Returns 1 on success,
++ * 0 if the section/key isn't present or doesn't parse. */
++int theme_parse_kdeglobals_rgb( const char *ini_text, const char *section, const char *key,
++                                 unsigned char *r, unsigned char *g, unsigned char *b );
++
++/* Returns 1 if the given RGB triplet is perceptually dark (rec. 601 luma
++ * below the midpoint), 0 otherwise. Used both to classify a window
++ * background color read from kdeglobals when the desktop portal doesn't
++ * report a color-scheme preference, and to pick readable highlight/caption
++ * text (white on a dark accent, black on a light one). */
++int theme_parse_is_dark_rgb( unsigned char r, unsigned char g, unsigned char b );
++
++/* Shifts each channel of an RGB triplet by delta (negative darkens, positive
++ * lightens), clamping to 0-255. Used to derive the classic 3D bevel shades
++ * (highlight/shadow/dark-shadow/light) from a single button face color,
++ * since KDE's flat color scheme has no equivalent of its own. */
++void theme_parse_shade_rgb( unsigned char r, unsigned char g, unsigned char b, int delta,
++                             unsigned char *out_r, unsigned char *out_g, unsigned char *out_b );
++
++/* Averages two RGB triplets channel-wise. Used to derive a mid-tone (e.g.
++ * COLOR_GRAYTEXT) between a foreground and background color. */
++void theme_parse_blend_rgb( unsigned char r1, unsigned char g1, unsigned char b1,
++                             unsigned char r2, unsigned char g2, unsigned char b2,
++                             unsigned char *out_r, unsigned char *out_g, unsigned char *out_b );
++
++/* Parses a Qt serialized font descriptor
++ * ("Family,pointSize,pixelSize,styleHint,weight,italic,underline,strikeout,fixedPitch,capitalization")
++ * found at [section] key= in a kdeglobals INI text buffer. Copies the family
++ * name into family_buf (nul-terminated, truncated to family_buf_size) and
++ * sets *point_size. If the serialized pointSize is <= 0 (Qt's convention for
++ * "unset, use pixelSize instead"), falls back to converting the pixelSize
++ * field to points assuming 96 DPI, since kdeglobals carries no DPI of its
++ * own. Returns 1 on success, 0 if the section/key isn't present or the
++ * descriptor doesn't parse to a usable family + size. */
++int theme_parse_kdeglobals_font( const char *ini_text, const char *section, const char *key,
++                                  char *family_buf, size_t family_buf_size, double *point_size );
++
++/* Clamps a 0..1 portal-style color channel to a 0..255 byte, rounding to
++ * nearest. Out-of-range input is clamped rather than treated as an error,
++ * since a slightly-out-of-spec portal implementation shouldn't break sync. */
++unsigned char theme_parse_float_to_byte( double v );
++
++#endif /* THEME_PARSE_H */
+diff --git a/programs/wineboot/theme_sync.c b/programs/wineboot/theme_sync.c
+new file mode 100644
+index 0000000..7e94439
+--- /dev/null
++++ b/programs/wineboot/theme_sync.c
+@@ -0,0 +1,238 @@
++/*
++ * KDE Plasma desktop theme sync (PE side)
++ *
++ * Copyright 2026 Wine Project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <string.h>
++
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "winreg.h"
++#include "winnls.h"
++#undef WIN32_NO_STATUS
++#include "ntstatus.h"
++#include "wine/debug.h"
++#include "wine/appdefaults.h"
++
++#include "unixlib.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wineboot);
++
++#define UNIX_CALL( func, params ) WINE_UNIX_CALL( unix_ ## func, params )
++
++static NTSTATUS call_unix_theme_sync( enum wineboot_unix_funcs code, void *params )
++{
++    if (!__wine_unixlib_handle) return STATUS_NOT_SUPPORTED;
++    return WINE_UNIX_CALL( code, params );
++}
++
++/* Only KDE Plasma is supported: KDE_FULL_SESSION is set by startkde/plasma
++ * session scripts, and XDG_CURRENT_DESKTOP lists "KDE" (possibly among
++ * other values on layered setups). Neither check touches any other desktop
++ * environment. */
++static BOOL is_kde_session(void)
++{
++    WCHAR buf[256];
++    DWORD len;
++
++    len = GetEnvironmentVariableW( L"XDG_CURRENT_DESKTOP", buf, ARRAY_SIZE(buf) );
++    if (len && len < ARRAY_SIZE(buf) && wcsstr( buf, L"KDE" )) return TRUE;
++
++    len = GetEnvironmentVariableW( L"KDE_FULL_SESSION", buf, ARRAY_SIZE(buf) );
++    if (len && len < ARRAY_SIZE(buf) && !wcsicmp( buf, L"true" )) return TRUE;
++
++    return FALSE;
++}
++
++enum theme_sync_policy { THEME_SYNC_NEVER, THEME_SYNC_AUTO, THEME_SYNC_ALWAYS };
++
++static enum theme_sync_policy get_theme_sync_policy(void)
++{
++    char env[16];
++    WCHAR value[16];
++
++    if (GetEnvironmentVariableA( "WINE_THEME_SYNC", env, sizeof(env) ))
++    {
++        if (!strcmp( env, "0" )) return THEME_SYNC_NEVER;
++        if (!strcmp( env, "1" )) return THEME_SYNC_ALWAYS;
++    }
++
++    if (wine_get_appdefaults_reg_sz( L"Desktop", L"ThemeSync", value, sizeof(value) ))
++    {
++        if (!wcsicmp( value, L"never" )) return THEME_SYNC_NEVER;
++        if (!wcsicmp( value, L"always" )) return THEME_SYNC_ALWAYS;
++    }
++
++    return THEME_SYNC_AUTO;
++}
++
++/* Writes AppsUseLightTheme/SystemUsesLightTheme so apps that actually query
++ * dark-mode state (uxtheme's ShouldAppsUseDarkMode(), the WinRT UISettings
++ * API) see the desktop's real preference. This does *not* affect classic
++ * (non-uxtheme) Win32 controls - nothing in Wine's uxtheme currently
++ * branches control painting on these values - that's what apply_colors()
++ * below is for. */
++static void apply_dark_mode_registry( BOOL is_dark )
++{
++    static const WCHAR keypath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
++    HKEY key;
++    DWORD value = is_dark ? 0 : 1;
++
++    if (RegCreateKeyExW( HKEY_CURRENT_USER, keypath, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL )) return;
++    RegSetValueExW( key, L"AppsUseLightTheme", 0, REG_DWORD, (const BYTE *)&value, sizeof(value) );
++    RegSetValueExW( key, L"SystemUsesLightTheme", 0, REG_DWORD, (const BYTE *)&value, sizeof(value) );
++    RegCloseKey( key );
++}
++
++/* Applies the classic Win32 sys-color palette derived from the desktop's
++ * accent color plus its actual window/button colors. The window/button
++ * colors are what make this track light vs. dark: accent alone only
++ * affects highlight-related entries and leaves COLOR_WINDOW/COLOR_BTNFACE -
++ * what most dialog chrome actually paints with - at Wine's stock light
++ * defaults. All shades are pre-derived unix-side (theme_parse.c is
++ * unix-only); this just maps them onto SetSysColors() indices. */
++static void apply_colors( const struct theme_sync_result *result )
++{
++    int indices[32]; /* 7 accent + 2 window + 20 button entries, max */
++    COLORREF colors[32];
++    unsigned int n = 0;
++
++#define ADD( idx, r, g, b ) do { indices[n] = (idx); colors[n] = RGB( (r), (g), (b) ); n++; } while (0)
++
++    if (result->accent_found)
++    {
++        ADD( COLOR_HIGHLIGHT, result->accent_r, result->accent_g, result->accent_b );
++        ADD( COLOR_HOTLIGHT, result->accent_r, result->accent_g, result->accent_b );
++        ADD( COLOR_ACTIVECAPTION, result->accent_r, result->accent_g, result->accent_b );
++        ADD( COLOR_GRADIENTACTIVECAPTION, result->accent_r, result->accent_g, result->accent_b );
++        ADD( COLOR_MENUHILIGHT, result->accent_r, result->accent_g, result->accent_b );
++        ADD( COLOR_HIGHLIGHTTEXT, result->accent_text_r, result->accent_text_g, result->accent_text_b );
++        ADD( COLOR_CAPTIONTEXT, result->accent_text_r, result->accent_text_g, result->accent_text_b );
++    }
++
++    if (result->window_found)
++    {
++        ADD( COLOR_WINDOW, result->window_bg_r, result->window_bg_g, result->window_bg_b );
++        ADD( COLOR_WINDOWTEXT, result->window_fg_r, result->window_fg_g, result->window_fg_b );
++    }
++
++    if (result->button_found)
++    {
++        ADD( COLOR_BTNFACE, result->button_bg_r, result->button_bg_g, result->button_bg_b );
++        ADD( COLOR_BTNTEXT, result->button_fg_r, result->button_fg_g, result->button_fg_b );
++        ADD( COLOR_MENU, result->button_bg_r, result->button_bg_g, result->button_bg_b );
++        ADD( COLOR_MENUTEXT, result->button_fg_r, result->button_fg_g, result->button_fg_b );
++        ADD( COLOR_MENUBAR, result->button_bg_r, result->button_bg_g, result->button_bg_b );
++        ADD( COLOR_APPWORKSPACE, result->button_bg_r, result->button_bg_g, result->button_bg_b );
++        ADD( COLOR_BACKGROUND, result->button_bg_r, result->button_bg_g, result->button_bg_b );
++        ADD( COLOR_ACTIVEBORDER, result->button_bg_r, result->button_bg_g, result->button_bg_b );
++        ADD( COLOR_INACTIVEBORDER, result->button_bg_r, result->button_bg_g, result->button_bg_b );
++        ADD( COLOR_INACTIVECAPTION, result->button_bg_r, result->button_bg_g, result->button_bg_b );
++        ADD( COLOR_INACTIVECAPTIONTEXT, result->button_fg_r, result->button_fg_g, result->button_fg_b );
++        ADD( COLOR_INFOBK, result->shade_light_r, result->shade_light_g, result->shade_light_b );
++        ADD( COLOR_INFOTEXT, result->button_fg_r, result->button_fg_g, result->button_fg_b );
++        ADD( COLOR_WINDOWFRAME, result->shade_shadow_r, result->shade_shadow_g, result->shade_shadow_b );
++        ADD( COLOR_SCROLLBAR, result->shade_shadow_r, result->shade_shadow_g, result->shade_shadow_b );
++        ADD( COLOR_BTNHIGHLIGHT, result->shade_highlight_r, result->shade_highlight_g, result->shade_highlight_b );
++        ADD( COLOR_BTNSHADOW, result->shade_shadow_r, result->shade_shadow_g, result->shade_shadow_b );
++        ADD( COLOR_3DDKSHADOW, result->shade_dkshadow_r, result->shade_dkshadow_g, result->shade_dkshadow_b );
++        ADD( COLOR_3DLIGHT, result->shade_light_r, result->shade_light_g, result->shade_light_b );
++        ADD( COLOR_GRAYTEXT, result->graytext_r, result->graytext_g, result->graytext_b );
++    }
++
++#undef ADD
++
++    if (n) SetSysColors( n, indices, colors );
++}
++
++static void set_logfont( LOGFONTW *font, const char *family_utf8, double point_size )
++{
++    WCHAR family[THEME_FONT_FAMILY_MAX];
++    HDC hdc;
++
++    if (!MultiByteToWideChar( CP_UTF8, 0, family_utf8, -1, family, ARRAY_SIZE(family) )) return;
++
++    hdc = GetDC( 0 );
++    font->lfHeight = -MulDiv( (int)(point_size + 0.5), GetDeviceCaps( hdc, LOGPIXELSY ), 72 );
++    ReleaseDC( 0, hdc );
++    lstrcpyW( font->lfFaceName, family );
++}
++
++static void apply_fonts( const struct theme_sync_result *result )
++{
++    NONCLIENTMETRICSW ncm = { sizeof(ncm) };
++    LOGFONTW icon_font;
++    BOOL have_caption;
++    const char *caption_family;
++    double caption_point_size;
++
++    if (!result->ui_font_found && !result->caption_font_found) return;
++    if (!SystemParametersInfoW( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0 )) return;
++
++    if (result->ui_font_found)
++    {
++        set_logfont( &ncm.lfMenuFont, result->ui_font_family, result->ui_font_point_size );
++        set_logfont( &ncm.lfMessageFont, result->ui_font_family, result->ui_font_point_size );
++        set_logfont( &ncm.lfStatusFont, result->ui_font_family, result->ui_font_point_size );
++
++        icon_font = ncm.lfMessageFont;
++        SystemParametersInfoW( SPI_SETICONTITLELOGFONT, sizeof(icon_font), &icon_font,
++                                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
++    }
++
++    have_caption = result->caption_font_found || result->ui_font_found;
++    caption_family = result->caption_font_found ? result->caption_font_family : result->ui_font_family;
++    caption_point_size = result->caption_font_found ? result->caption_font_point_size : result->ui_font_point_size;
++
++    if (have_caption)
++    {
++        set_logfont( &ncm.lfCaptionFont, caption_family, caption_point_size );
++        set_logfont( &ncm.lfSmCaptionFont, caption_family, caption_point_size );
++    }
++
++    SystemParametersInfoW( SPI_SETNONCLIENTMETRICS, sizeof(ncm), &ncm, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
++}
++
++/* Called once per wineboot session (see wineboot.c:main()). Best-effort:
++ * queries the host KDE Plasma desktop for its accent color and primary
++ * font and applies them to the classic Win32 sys-color/NONCLIENTMETRICS
++ * registry state, so GUI apps look native without any manual winecfg
++ * theming. Never fails wineboot - any lookup failure just leaves Wine's
++ * existing colors/fonts untouched. */
++void sync_desktop_theme(void)
++{
++    struct theme_sync_result result;
++    enum theme_sync_policy policy = get_theme_sync_policy();
++
++    if (policy == THEME_SYNC_NEVER) return;
++    if (policy == THEME_SYNC_AUTO && !is_kde_session()) return;
++
++    __wine_init_unix_call();
++
++    memset( &result, 0, sizeof(result) );
++    if (call_unix_theme_sync( unix_theme_sync_query, &result ) != STATUS_SUCCESS) return;
++
++    apply_colors( &result );
++    if (result.dark_found) apply_dark_mode_registry( result.is_dark );
++    apply_fonts( &result );
++}
+diff --git a/programs/wineboot/theme_sync_unix.c b/programs/wineboot/theme_sync_unix.c
+new file mode 100644
+index 0000000..41f2daf
+--- /dev/null
++++ b/programs/wineboot/theme_sync_unix.c
+@@ -0,0 +1,364 @@
++/*
++ * KDE Plasma desktop theme query (accent color + primary font)
++ *
++ * Copyright 2026 Wine Project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <limits.h>
++#include <unistd.h>
++#include <dlfcn.h>
++#include <dbus/dbus.h>
++
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#undef WIN32_NO_STATUS
++#include "ntstatus.h"
++#include "wine/debug.h"
++#include "unixlib.h"
++#include "theme_parse.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wineboot);
++
++/* We dlopen libdbus at runtime, so don't hard-require the development package.
++ * When configure can't determine the SONAME, fall back to the common Linux
++ * SONAME (same approach as dlls/comdlg32/portal_dbus.c). */
++#ifndef SONAME_LIBDBUS_1
++#define SONAME_LIBDBUS_1 "libdbus-1.so.3"
++#endif
++
++#define DBUS_FUNCS \
++    DO_FUNC(dbus_bus_get); \
++    DO_FUNC(dbus_connection_send_with_reply_and_block); \
++    DO_FUNC(dbus_connection_unref); \
++    DO_FUNC(dbus_error_free); \
++    DO_FUNC(dbus_error_init); \
++    DO_FUNC(dbus_message_iter_append_basic); \
++    DO_FUNC(dbus_message_iter_close_container); \
++    DO_FUNC(dbus_message_iter_get_arg_type); \
++    DO_FUNC(dbus_message_iter_get_basic); \
++    DO_FUNC(dbus_message_iter_init); \
++    DO_FUNC(dbus_message_iter_init_append); \
++    DO_FUNC(dbus_message_iter_next); \
++    DO_FUNC(dbus_message_iter_open_container); \
++    DO_FUNC(dbus_message_iter_recurse); \
++    DO_FUNC(dbus_message_new_method_call); \
++    DO_FUNC(dbus_message_unref);
++
++#define DO_FUNC(f) static typeof(f) * p_##f
++DBUS_FUNCS;
++#undef DO_FUNC
++
++static BOOL load_dbus_functions(void)
++{
++    void *handle = dlopen( SONAME_LIBDBUS_1, RTLD_NOW );
++
++    if (!handle)
++    {
++        WARN( "Failed to load %s: %s\n", SONAME_LIBDBUS_1, dlerror() );
++        return FALSE;
++    }
++
++#define DO_FUNC(f) \
++    if (!(p_##f = dlsym( handle, #f ))) \
++    { \
++        WARN( "Failed to load symbol %s: %s\n", #f, dlerror() ); \
++        return FALSE; \
++    }
++    DBUS_FUNCS;
++#undef DO_FUNC
++
++    return TRUE;
++}
++
++/* Queries org.freedesktop.portal.Settings.ReadAll(["org.freedesktop.appearance"])
++ * over the D-Bus session bus for the "accent-color" key ((ddd), 0..1 doubles)
++ * and the "color-scheme" key (uint32: 0=no preference, 1=prefer dark,
++ * 2=prefer light). This is the desktop-agnostic path: it works whenever a
++ * portal backend is running (xdg-desktop-portal-kde on Plasma), without any
++ * KDE-specific file parsing. Populates result->accent_* and
++ * result->dark_found/is_dark for whichever keys the portal actually
++ * reports; callers should still fall back to kdeglobals for whatever wasn't
++ * found (this call site can't tell "portal unavailable" apart from "portal
++ * available but doesn't report color-scheme yet"). */
++static void query_portal_appearance( struct theme_sync_result *result )
++{
++    DBusError error;
++    DBusConnection *connection;
++    DBusMessage *request, *reply;
++    DBusMessageIter args, arr, outer_entry, namespace_iter, inner_entry;
++    const char *namespace_arg = "org.freedesktop.appearance";
++
++    p_dbus_error_init( &error );
++    connection = p_dbus_bus_get( DBUS_BUS_SESSION, &error );
++    if (!connection)
++    {
++        WARN( "Failed to connect to session bus: %s\n", error.message );
++        p_dbus_error_free( &error );
++        return;
++    }
++
++    request = p_dbus_message_new_method_call( "org.freedesktop.portal.Desktop",
++                                               "/org/freedesktop/portal/desktop",
++                                               "org.freedesktop.portal.Settings", "ReadAll" );
++    if (!request)
++    {
++        p_dbus_connection_unref( connection );
++        return;
++    }
++
++    p_dbus_message_iter_init_append( request, &args );
++    p_dbus_message_iter_open_container( &args, DBUS_TYPE_ARRAY, "s", &arr );
++    p_dbus_message_iter_append_basic( &arr, DBUS_TYPE_STRING, &namespace_arg );
++    p_dbus_message_iter_close_container( &args, &arr );
++
++    reply = p_dbus_connection_send_with_reply_and_block( connection, request, 2000, &error );
++    p_dbus_message_unref( request );
++    if (!reply)
++    {
++        WARN( "Settings.ReadAll failed: %s\n", error.message );
++        p_dbus_error_free( &error );
++        p_dbus_connection_unref( connection );
++        return;
++    }
++
++    if (p_dbus_message_iter_init( reply, &args ) &&
++        p_dbus_message_iter_get_arg_type( &args ) == DBUS_TYPE_ARRAY)
++    {
++        p_dbus_message_iter_recurse( &args, &outer_entry );
++        while (p_dbus_message_iter_get_arg_type( &outer_entry ) == DBUS_TYPE_DICT_ENTRY)
++        {
++            const char *namespace_name;
++
++            p_dbus_message_iter_recurse( &outer_entry, &namespace_iter );
++            p_dbus_message_iter_get_basic( &namespace_iter, &namespace_name );
++            p_dbus_message_iter_next( &namespace_iter );
++
++            if (!strcmp( namespace_name, "org.freedesktop.appearance" ) &&
++                p_dbus_message_iter_get_arg_type( &namespace_iter ) == DBUS_TYPE_ARRAY)
++            {
++                p_dbus_message_iter_recurse( &namespace_iter, &inner_entry );
++                while (p_dbus_message_iter_get_arg_type( &inner_entry ) == DBUS_TYPE_DICT_ENTRY)
++                {
++                    const char *key;
++                    DBusMessageIter kv, variant, triplet;
++
++                    p_dbus_message_iter_recurse( &inner_entry, &kv );
++                    p_dbus_message_iter_get_basic( &kv, &key );
++                    p_dbus_message_iter_next( &kv );
++
++                    if (!strcmp( key, "accent-color" ) &&
++                        p_dbus_message_iter_get_arg_type( &kv ) == DBUS_TYPE_VARIANT)
++                    {
++                        p_dbus_message_iter_recurse( &kv, &variant );
++                        if (p_dbus_message_iter_get_arg_type( &variant ) == DBUS_TYPE_STRUCT)
++                        {
++                            double rgb[3];
++                            int count = 0;
++
++                            p_dbus_message_iter_recurse( &variant, &triplet );
++                            while (count < 3 && p_dbus_message_iter_get_arg_type( &triplet ) == DBUS_TYPE_DOUBLE)
++                            {
++                                p_dbus_message_iter_get_basic( &triplet, &rgb[count] );
++                                count++;
++                                p_dbus_message_iter_next( &triplet );
++                            }
++                            if (count == 3)
++                            {
++                                result->accent_found = TRUE;
++                                result->accent_r = theme_parse_float_to_byte( rgb[0] );
++                                result->accent_g = theme_parse_float_to_byte( rgb[1] );
++                                result->accent_b = theme_parse_float_to_byte( rgb[2] );
++                            }
++                        }
++                    }
++                    else if (!strcmp( key, "color-scheme" ) &&
++                             p_dbus_message_iter_get_arg_type( &kv ) == DBUS_TYPE_VARIANT)
++                    {
++                        p_dbus_message_iter_recurse( &kv, &variant );
++                        if (p_dbus_message_iter_get_arg_type( &variant ) == DBUS_TYPE_UINT32)
++                        {
++                            dbus_uint32_t scheme;
++
++                            p_dbus_message_iter_get_basic( &variant, &scheme );
++                            if (scheme == 1 || scheme == 2)
++                            {
++                                result->dark_found = TRUE;
++                                result->is_dark = (scheme == 1);
++                            }
++                        }
++                    }
++                    p_dbus_message_iter_next( &inner_entry );
++                }
++            }
++            p_dbus_message_iter_next( &outer_entry );
++        }
++    }
++
++    p_dbus_message_unref( reply );
++    p_dbus_connection_unref( connection );
++}
++
++static char *read_file_contents( const char *path )
++{
++    FILE *f = fopen( path, "rb" );
++    char *buf;
++    long size;
++
++    if (!f) return NULL;
++
++    if (fseek( f, 0, SEEK_END ) || (size = ftell( f )) < 0 || fseek( f, 0, SEEK_SET ))
++    {
++        fclose( f );
++        return NULL;
++    }
++
++    if (!(buf = malloc( (size_t)size + 1 )))
++    {
++        fclose( f );
++        return NULL;
++    }
++
++    if (fread( buf, 1, (size_t)size, f ) != (size_t)size)
++    {
++        free( buf );
++        fclose( f );
++        return NULL;
++    }
++    buf[size] = 0;
++    fclose( f );
++    return buf;
++}
++
++/* kdeglobals is KDE's own INI file; parsing it directly is the KDE-native
++ * fallback for setups without a running xdg-desktop-portal backend, and the
++ * only source for font info (the portal doesn't standardize fonts). */
++static char *read_kdeglobals(void)
++{
++    const char *config_home = getenv( "XDG_CONFIG_HOME" );
++    const char *home = getenv( "HOME" );
++    char path[PATH_MAX];
++
++    if (config_home && *config_home)
++        snprintf( path, sizeof(path), "%s/kdeglobals", config_home );
++    else if (home && *home)
++        snprintf( path, sizeof(path), "%s/.config/kdeglobals", home );
++    else
++        return NULL;
++
++    return read_file_contents( path );
++}
++
++/* Reads the [Colors:Window] and [Colors:Button] BackgroundNormal/
++ * ForegroundNormal pairs kdeglobals already carries fully resolved
++ * (Plasma merges the active color scheme's values straight into
++ * kdeglobals, so no separate .colors file lookup is needed). These are
++ * what classic (non-uxtheme) Win32 controls actually paint dialogs,
++ * buttons and menus with - accent color alone only affects a handful of
++ * highlight-related colors and does nothing about the base light/dark
++ * palette. */
++static void query_kdeglobals_colors( const char *kdeglobals, struct theme_sync_result *result )
++{
++    unsigned char bg_r, bg_g, bg_b, fg_r, fg_g, fg_b;
++
++    if (theme_parse_kdeglobals_rgb( kdeglobals, "Colors:Window", "BackgroundNormal", &bg_r, &bg_g, &bg_b ) &&
++        theme_parse_kdeglobals_rgb( kdeglobals, "Colors:Window", "ForegroundNormal", &fg_r, &fg_g, &fg_b ))
++    {
++        result->window_found = TRUE;
++        result->window_bg_r = bg_r; result->window_bg_g = bg_g; result->window_bg_b = bg_b;
++        result->window_fg_r = fg_r; result->window_fg_g = fg_g; result->window_fg_b = fg_b;
++    }
++
++    if (theme_parse_kdeglobals_rgb( kdeglobals, "Colors:Button", "BackgroundNormal", &bg_r, &bg_g, &bg_b ) &&
++        theme_parse_kdeglobals_rgb( kdeglobals, "Colors:Button", "ForegroundNormal", &fg_r, &fg_g, &fg_b ))
++    {
++        result->button_found = TRUE;
++        result->button_bg_r = bg_r; result->button_bg_g = bg_g; result->button_bg_b = bg_b;
++        result->button_fg_r = fg_r; result->button_fg_g = fg_g; result->button_fg_b = fg_b;
++
++        theme_parse_shade_rgb( bg_r, bg_g, bg_b, 40, &result->shade_highlight_r, &result->shade_highlight_g, &result->shade_highlight_b );
++        theme_parse_shade_rgb( bg_r, bg_g, bg_b, -50, &result->shade_shadow_r, &result->shade_shadow_g, &result->shade_shadow_b );
++        theme_parse_shade_rgb( bg_r, bg_g, bg_b, -100, &result->shade_dkshadow_r, &result->shade_dkshadow_g, &result->shade_dkshadow_b );
++        theme_parse_shade_rgb( bg_r, bg_g, bg_b, 20, &result->shade_light_r, &result->shade_light_g, &result->shade_light_b );
++        theme_parse_blend_rgb( bg_r, bg_g, bg_b, fg_r, fg_g, fg_b, &result->graytext_r, &result->graytext_g, &result->graytext_b );
++    }
++}
++
++NTSTATUS CDECL theme_sync_query( void *args )
++{
++    struct theme_sync_result *result = args;
++    char *kdeglobals;
++    BOOL have_dbus;
++
++    memset( result, 0, sizeof(*result) );
++
++    have_dbus = load_dbus_functions();
++    if (have_dbus) query_portal_appearance( result );
++
++    if ((kdeglobals = read_kdeglobals()))
++    {
++        unsigned char r, g, b;
++
++        if (!result->accent_found && theme_parse_kdeglobals_accent( kdeglobals, &r, &g, &b ))
++        {
++            result->accent_found = TRUE;
++            result->accent_r = r;
++            result->accent_g = g;
++            result->accent_b = b;
++        }
++
++        query_kdeglobals_colors( kdeglobals, result );
++
++        /* The portal's color-scheme key is a relatively recent addition and
++         * not every portal backend reports it; when it didn't, classify
++         * dark/light from the actual window background we just read
++         * instead of leaving modern (UISettings-aware) apps with no
++         * signal at all. */
++        if (!result->dark_found && result->window_found)
++        {
++            result->dark_found = TRUE;
++            result->is_dark = theme_parse_is_dark_rgb( result->window_bg_r, result->window_bg_g, result->window_bg_b );
++        }
++
++        result->ui_font_found = theme_parse_kdeglobals_font(
++            kdeglobals, "General", "font",
++            result->ui_font_family, sizeof(result->ui_font_family), &result->ui_font_point_size );
++
++        result->caption_font_found = theme_parse_kdeglobals_font(
++            kdeglobals, "WM", "activeFont",
++            result->caption_font_family, sizeof(result->caption_font_family), &result->caption_font_point_size );
++
++        free( kdeglobals );
++    }
++
++    if (result->accent_found)
++    {
++        BYTE contrast = theme_parse_is_dark_rgb( result->accent_r, result->accent_g, result->accent_b ) ? 255 : 0;
++        result->accent_text_r = result->accent_text_g = result->accent_text_b = contrast;
++    }
++
++    return STATUS_SUCCESS;
++}
+diff --git a/programs/wineboot/unixlib.c b/programs/wineboot/unixlib.c
+new file mode 100644
+index 00000000000..133fc004ece
+--- /dev/null
++++ b/programs/wineboot/unixlib.c
+@@ -0,0 +1,50 @@
++/*
++ * Unix library entry point for wineboot (KDE Plasma theme sync)
++ *
++ * Copyright 2026 Wine Project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++
++#include "unixlib.h"
++
++/* Forward declaration from theme_sync_unix.c */
++NTSTATUS CDECL theme_sync_query(void *args);
++
++static NTSTATUS CDECL unix_theme_sync_query_wrapper(void *args)
++{
++    return theme_sync_query(args);
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    unix_theme_sync_query_wrapper,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_theme_sync_query + 1 );
+diff --git a/programs/wineboot/unixlib.h b/programs/wineboot/unixlib.h
+new file mode 100644
+index 0000000..bbd7458
+--- /dev/null
++++ b/programs/wineboot/unixlib.h
+@@ -0,0 +1,90 @@
++/*
++ * Unix library interface for wineboot (KDE Plasma theme sync)
++ *
++ * Copyright 2026 Wine Project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINEBOOT_UNIXLIB_H
++#define __WINE_WINEBOOT_UNIXLIB_H
++
++#include "windef.h"
++#include "winternl.h"
++#include "wine/unixlib.h"
++
++#define THEME_FONT_FAMILY_MAX 32 /* matches LF_FACESIZE */
++
++struct theme_sync_result
++{
++    UINT accent_found;
++    BYTE accent_r, accent_g, accent_b;
++    /* Contrast text color for an accent-colored background (white or black,
++     * whichever reads on top of accent_r/g/b), used for COLOR_HIGHLIGHTTEXT
++     * and COLOR_CAPTIONTEXT. Computed unix-side since the luma helper that
++     * picks it lives in the unix-only theme_parse.c; the PE side just
++     * applies whatever arrives here. */
++    BYTE accent_text_r, accent_text_g, accent_text_b;
++
++    /* Whether the desktop is in dark mode. Source priority: the portal's
++     * own color-scheme preference when available, else a luminance
++     * heuristic on the window background color below. Independent of
++     * window_found/button_found: this only drives the
++     * AppsUseLightTheme/SystemUsesLightTheme registry flag that modern
++     * (UISettings-aware) apps consult - it has no bearing on whether the
++     * classic system-color palette below reads as dark, since that palette
++     * already reflects whatever window/button colors were actually found. */
++    UINT dark_found;
++    UINT is_dark;
++
++    /* [Colors:Window] - what classic COLOR_WINDOW-painted controls (edit
++     * boxes, list views, ...) use. */
++    UINT window_found;
++    BYTE window_bg_r, window_bg_g, window_bg_b;
++    BYTE window_fg_r, window_fg_g, window_fg_b;
++
++    /* [Colors:Button] - what classic COLOR_BTNFACE-painted surfaces (dialog
++     * backgrounds, buttons, menus, ...) use. This is the pair that actually
++     * fixes "still looks light on a dark desktop", since most dialog chrome
++     * paints with COLOR_BTNFACE, not COLOR_WINDOW. Also the base color the
++     * shade_* fields below are derived from. */
++    UINT button_found;
++    BYTE button_bg_r, button_bg_g, button_bg_b;
++    BYTE button_fg_r, button_fg_g, button_fg_b;
++
++    /* Classic 3D bevel shades derived from button_bg (KDE's flat color
++     * scheme has no equivalent of its own), plus a blended dim text color.
++     * Only meaningful when button_found is set. */
++    BYTE shade_highlight_r, shade_highlight_g, shade_highlight_b; /* COLOR_3DHIGHLIGHT */
++    BYTE shade_shadow_r, shade_shadow_g, shade_shadow_b;          /* COLOR_3DSHADOW */
++    BYTE shade_dkshadow_r, shade_dkshadow_g, shade_dkshadow_b;    /* COLOR_3DDKSHADOW */
++    BYTE shade_light_r, shade_light_g, shade_light_b;             /* COLOR_3DLIGHT */
++    BYTE graytext_r, graytext_g, graytext_b;                      /* COLOR_GRAYTEXT */
++
++    UINT ui_font_found;             /* general UI font: menu/message/status */
++    char ui_font_family[THEME_FONT_FAMILY_MAX];
++    double ui_font_point_size;
++
++    UINT caption_font_found;        /* window titlebar font, from kdeglobals [WM] */
++    char caption_font_family[THEME_FONT_FAMILY_MAX];
++    double caption_font_point_size;
++};
++
++enum wineboot_unix_funcs
++{
++    unix_theme_sync_query,
++};
++
++#endif /* __WINE_WINEBOOT_UNIXLIB_H */
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index b49ad3c005c..ea263740104 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -86,6 +86,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(wineboot);
+ extern BOOL shutdown_close_windows( BOOL force );
+ extern BOOL shutdown_all_desktops( BOOL force );
+ extern void kill_processes( BOOL kill_desktop );
++extern void sync_desktop_theme( void );
+ 
+ static WCHAR windowsdir[MAX_PATH];
+ static const BOOL is_64bit = sizeof(void *) > sizeof(int);
+@@ -1941,6 +1942,7 @@ int __cdecl main( int argc, char *argv[] )
+     create_known_dlls();
+     initialize_internet();
+     create_sqmclient_registry_key();
++    sync_desktop_theme();
+ 
+     ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunOnce", TRUE, TRUE );
+ 

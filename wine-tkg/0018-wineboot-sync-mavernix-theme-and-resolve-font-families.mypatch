@@ -1,0 +1,223 @@
+From 06e4d0e23c537cad35ae3320a53d72faf35af503 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Fri, 20 Nov 2026 16:02:28 +0100
+Subject: [PATCH] wineboot: sync the desktop theme in Mavernix sessions and
+ resolve hidden font families
+
+---
+ programs/wineboot/theme_sync.c      | 51 +++++++++++++++++------
+ programs/wineboot/theme_sync_unix.c | 63 +++++++++++++++++++++++++++++
+ programs/wineboot/unixlib.h         |  2 +
+ 4 files changed, 104 insertions(+), 12 deletions(-)
+
+diff --git a/programs/wineboot/theme_sync.c b/programs/wineboot/theme_sync.c
+index 7e94439..d729cab 100644
+--- a/programs/wineboot/theme_sync.c
++++ b/programs/wineboot/theme_sync.c
+@@ -46,16 +46,17 @@ static NTSTATUS call_unix_theme_sync( enum wineboot_unix_funcs code, void *param
+     return WINE_UNIX_CALL( code, params );
+ }
+ 
+-/* Only KDE Plasma is supported: KDE_FULL_SESSION is set by startkde/plasma
+- * session scripts, and XDG_CURRENT_DESKTOP lists "KDE" (possibly among
+- * other values on layered setups). Neither check touches any other desktop
+- * environment. */
++/* KDE Plasma, and Mavernix, which keeps kdeglobals and the settings portal
++ * current for its own theme. ntdll hands XDG_ variables over as WINE_HOST_XDG_. */
+ static BOOL is_kde_session(void)
+ {
+     WCHAR buf[256];
+     DWORD len;
+ 
+-    len = GetEnvironmentVariableW( L"XDG_CURRENT_DESKTOP", buf, ARRAY_SIZE(buf) );
++    len = GetEnvironmentVariableW( L"WINE_HOST_XDG_SESSION_DESKTOP", buf, ARRAY_SIZE(buf) );
++    if (len && len < ARRAY_SIZE(buf) && !wcsicmp( buf, L"mavernix" )) return TRUE;
++
++    len = GetEnvironmentVariableW( L"WINE_HOST_XDG_CURRENT_DESKTOP", buf, ARRAY_SIZE(buf) );
+     if (len && len < ARRAY_SIZE(buf) && wcsstr( buf, L"KDE" )) return TRUE;
+ 
+     len = GetEnvironmentVariableW( L"KDE_FULL_SESSION", buf, ARRAY_SIZE(buf) );
+@@ -165,7 +166,24 @@ static void apply_colors( const struct theme_sync_result *result )
+     if (n) SetSysColors( n, indices, colors );
+ }
+ 
+-static void set_logfont( LOGFONTW *font, const char *family_utf8, double point_size )
++static int CALLBACK count_family( const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM count )
++{
++    (*(int *)count)++;
++    return 0;
++}
++
++static BOOL font_family_known( HDC hdc, const WCHAR *family )
++{
++    LOGFONTW lf = { .lfCharSet = DEFAULT_CHARSET };
++    int count = 0;
++
++    lstrcpynW( lf.lfFaceName, family, ARRAY_SIZE(lf.lfFaceName) );
++    EnumFontFamiliesExW( hdc, &lf, count_family, (LPARAM)&count, 0 );
++    return count > 0;
++}
++
++/* Leaves the font alone when Wine knows neither name, as GDI would put Arial in. */
++static void set_logfont( LOGFONTW *font, const char *family_utf8, const char *match_utf8, double point_size )
+ {
+     WCHAR family[THEME_FONT_FAMILY_MAX];
+     HDC hdc;
+@@ -173,6 +191,14 @@ static void set_logfont( LOGFONTW *font, const char *family_utf8, double point_s
+     if (!MultiByteToWideChar( CP_UTF8, 0, family_utf8, -1, family, ARRAY_SIZE(family) )) return;
+ 
+     hdc = GetDC( 0 );
++    if (!font_family_known( hdc, family ) &&
++        (!match_utf8[0] || !MultiByteToWideChar( CP_UTF8, 0, match_utf8, -1, family, ARRAY_SIZE(family) ) ||
++         !font_family_known( hdc, family )))
++    {
++        WARN( "no font for %s\n", debugstr_a(family_utf8) );
++        ReleaseDC( 0, hdc );
++        return;
++    }
+     font->lfHeight = -MulDiv( (int)(point_size + 0.5), GetDeviceCaps( hdc, LOGPIXELSY ), 72 );
+     ReleaseDC( 0, hdc );
+     lstrcpyW( font->lfFaceName, family );
+@@ -183,7 +209,7 @@ static void apply_fonts( const struct theme_sync_result *result )
+     NONCLIENTMETRICSW ncm = { sizeof(ncm) };
+     LOGFONTW icon_font;
+     BOOL have_caption;
+-    const char *caption_family;
++    const char *caption_family, *caption_match;
+     double caption_point_size;
+ 
+     if (!result->ui_font_found && !result->caption_font_found) return;
+@@ -191,9 +217,9 @@ static void apply_fonts( const struct theme_sync_result *result )
+ 
+     if (result->ui_font_found)
+     {
+-        set_logfont( &ncm.lfMenuFont, result->ui_font_family, result->ui_font_point_size );
+-        set_logfont( &ncm.lfMessageFont, result->ui_font_family, result->ui_font_point_size );
+-        set_logfont( &ncm.lfStatusFont, result->ui_font_family, result->ui_font_point_size );
++        set_logfont( &ncm.lfMenuFont, result->ui_font_family, result->ui_font_match, result->ui_font_point_size );
++        set_logfont( &ncm.lfMessageFont, result->ui_font_family, result->ui_font_match, result->ui_font_point_size );
++        set_logfont( &ncm.lfStatusFont, result->ui_font_family, result->ui_font_match, result->ui_font_point_size );
+ 
+         icon_font = ncm.lfMessageFont;
+         SystemParametersInfoW( SPI_SETICONTITLELOGFONT, sizeof(icon_font), &icon_font,
+@@ -202,12 +228,13 @@ static void apply_fonts( const struct theme_sync_result *result )
+ 
+     have_caption = result->caption_font_found || result->ui_font_found;
+     caption_family = result->caption_font_found ? result->caption_font_family : result->ui_font_family;
++    caption_match = result->caption_font_found ? result->caption_font_match : result->ui_font_match;
+     caption_point_size = result->caption_font_found ? result->caption_font_point_size : result->ui_font_point_size;
+ 
+     if (have_caption)
+     {
+-        set_logfont( &ncm.lfCaptionFont, caption_family, caption_point_size );
+-        set_logfont( &ncm.lfSmCaptionFont, caption_family, caption_point_size );
++        set_logfont( &ncm.lfCaptionFont, caption_family, caption_match, caption_point_size );
++        set_logfont( &ncm.lfSmCaptionFont, caption_family, caption_match, caption_point_size );
+     }
+ 
+     SystemParametersInfoW( SPI_SETNONCLIENTMETRICS, sizeof(ncm), &ncm, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+diff --git a/programs/wineboot/theme_sync_unix.c b/programs/wineboot/theme_sync_unix.c
+index 41f2daf..0b624cf 100644
+--- a/programs/wineboot/theme_sync_unix.c
++++ b/programs/wineboot/theme_sync_unix.c
+@@ -31,6 +31,9 @@
+ #include <unistd.h>
+ #include <dlfcn.h>
+ #include <dbus/dbus.h>
++#ifdef SONAME_LIBFONTCONFIG
++#include <fontconfig/fontconfig.h>
++#endif
+ 
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+@@ -307,6 +310,61 @@ static void query_kdeglobals_colors( const char *kdeglobals, struct theme_sync_r
+     }
+ }
+ 
++#ifdef SONAME_LIBFONTCONFIG
++/* Hidden faces such as ".Lucida Grande UI" are not registered under that name,
++ * so take the first family of the font fontconfig picks for it. */
++static void resolve_font_family( const char *family, char *match, size_t size )
++{
++    static void *handle;
++    static FcPattern *(*p_FcPatternCreate)(void);
++    static FcBool (*p_FcPatternAddString)(FcPattern *, const char *, const FcChar8 *);
++    static FcBool (*p_FcConfigSubstitute)(FcConfig *, FcPattern *, FcMatchKind);
++    static void (*p_FcDefaultSubstitute)(FcPattern *);
++    static FcPattern *(*p_FcFontMatch)(FcConfig *, FcPattern *, FcResult *);
++    static FcResult (*p_FcPatternGetString)(const FcPattern *, const char *, int, FcChar8 **);
++    static void (*p_FcPatternDestroy)(FcPattern *);
++    FcPattern *pattern, *found;
++    FcResult res;
++    FcChar8 *name;
++    BOOL listed = FALSE;
++    int i;
++
++    if (!handle)
++    {
++        if (!(handle = dlopen( SONAME_LIBFONTCONFIG, RTLD_NOW ))) return;
++        p_FcPatternCreate = dlsym( handle, "FcPatternCreate" );
++        p_FcPatternAddString = dlsym( handle, "FcPatternAddString" );
++        p_FcConfigSubstitute = dlsym( handle, "FcConfigSubstitute" );
++        p_FcDefaultSubstitute = dlsym( handle, "FcDefaultSubstitute" );
++        p_FcFontMatch = dlsym( handle, "FcFontMatch" );
++        p_FcPatternGetString = dlsym( handle, "FcPatternGetString" );
++        p_FcPatternDestroy = dlsym( handle, "FcPatternDestroy" );
++    }
++    if (!p_FcPatternCreate || !p_FcPatternAddString || !p_FcConfigSubstitute || !p_FcDefaultSubstitute ||
++        !p_FcFontMatch || !p_FcPatternGetString || !p_FcPatternDestroy) return;
++
++    if (!(pattern = p_FcPatternCreate())) return;
++    p_FcPatternAddString( pattern, FC_FAMILY, (const FcChar8 *)family );
++    p_FcConfigSubstitute( NULL, pattern, FcMatchPattern );
++    p_FcDefaultSubstitute( pattern );
++    found = p_FcFontMatch( NULL, pattern, &res );
++    p_FcPatternDestroy( pattern );
++    if (!found) return;
++
++    for (i = 0; p_FcPatternGetString( found, FC_FAMILY, i, &name ) == FcResultMatch; i++)
++        if (!strcasecmp( (const char *)name, family )) listed = TRUE;
++    if (listed && p_FcPatternGetString( found, FC_FAMILY, 0, &name ) == FcResultMatch &&
++        strlen( (const char *)name ) < size)
++        strcpy( match, (const char *)name );
++    p_FcPatternDestroy( found );
++    TRACE( "font %s resolves to %s\n", debugstr_a(family), debugstr_a(match) );
++}
++#else
++static void resolve_font_family( const char *family, char *match, size_t size )
++{
++}
++#endif
++
+ NTSTATUS CDECL theme_sync_query( void *args )
+ {
+     struct theme_sync_result *result = args;
+@@ -354,6 +412,11 @@ NTSTATUS CDECL theme_sync_query( void *args )
+         free( kdeglobals );
+     }
+ 
++    if (result->ui_font_found)
++        resolve_font_family( result->ui_font_family, result->ui_font_match, sizeof(result->ui_font_match) );
++    if (result->caption_font_found)
++        resolve_font_family( result->caption_font_family, result->caption_font_match, sizeof(result->caption_font_match) );
++
+     if (result->accent_found)
+     {
+         BYTE contrast = theme_parse_is_dark_rgb( result->accent_r, result->accent_g, result->accent_b ) ? 255 : 0;
+diff --git a/programs/wineboot/unixlib.h b/programs/wineboot/unixlib.h
+index bbd7458..ab2bd86 100644
+--- a/programs/wineboot/unixlib.h
++++ b/programs/wineboot/unixlib.h
+@@ -75,10 +75,12 @@ struct theme_sync_result
+ 
+     UINT ui_font_found;             /* general UI font: menu/message/status */
+     char ui_font_family[THEME_FONT_FAMILY_MAX];
++    char ui_font_match[THEME_FONT_FAMILY_MAX];  /* family fontconfig resolves it to */
+     double ui_font_point_size;
+ 
+     UINT caption_font_found;        /* window titlebar font, from kdeglobals [WM] */
+     char caption_font_family[THEME_FONT_FAMILY_MAX];
++    char caption_font_match[THEME_FONT_FAMILY_MAX];
+     double caption_font_point_size;
+ };
+ 

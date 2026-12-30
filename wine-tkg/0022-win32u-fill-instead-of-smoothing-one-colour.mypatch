@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0100
+Subject: [PATCH] win32u: fill instead of smoothing a source of one colour
+
+Themes stretch small tiles of a single colour over whole windows in HALFTONE
+mode, and interpolating each pixel costs most of the time a window needs to
+paint. The pixels are the same.
+---
+diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
+--- a/dlls/win32u/dibdrv/primitives.c
++++ b/dlls/win32u/dibdrv/primitives.c
+@@ -7482,6 +7482,17 @@
+     *fixed_src_inc_y = mirrored_y ? -((INT64)src_height << 32) / dst_height : ((INT64)src_height << 32) / dst_height;
+ }
+ 
++static BOOL is_solid_rect_32( const dib_info *dib, const RECT *rc )
++{
++    DWORD *start = get_pixel_ptr_32( dib, rc->left, rc->top ), *ptr = start, color = *start & 0xffffff;
++    int x, y;
++
++    for (y = rc->top; y < rc->bottom; y++, ptr += dib->stride / 4)
++        for (x = 0; x < rc->right - rc->left; x++)
++            if ((ptr[x] & 0xffffff) != color) return FALSE;
++    return TRUE;
++}
++
+ static void halftone_888( const dib_info *dst_dib, const struct bitblt_coords *dst,
+                           const dib_info *src_dib, const struct bitblt_coords *src )
+ {
+@@ -7498,6 +7509,13 @@
+     calc_halftone_params( dst, src, &dst_rect, &src_rect, &src_start_x, &src_start_y, &fixed_src_inc_x,
+                           &fixed_src_inc_y );
+ 
++    /* interpolating one colour gives that colour, themes stretch such tiles over whole windows */
++    if (is_solid_rect_32( src_dib, &src_rect ))
++    {
++        solid_rects_32( dst_dib, 1, &dst_rect, 0, *get_pixel_ptr_32( src_dib, src_rect.left, src_rect.top ) & 0xffffff );
++        return;
++    }
++
+     fixed_y = (INT64)src_start_y << 32;
+     dst_ptr = get_pixel_ptr_32( dst_dib, dst_rect.left, dst_rect.top );
+     for (dst_y = 0; dst_y < dst_rect.bottom - dst_rect.top; ++dst_y)

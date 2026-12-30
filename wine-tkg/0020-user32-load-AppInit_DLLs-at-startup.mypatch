@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Fri, 27 Nov 2026 05:30:00 +0100
+Subject: [PATCH] kernelbase: Load AppInit_DLLs when user32 starts.
+
+With LoadAppInit_DLLs set to a non-zero DWORD under
+HKLM\Software\Microsoft\Windows NT\CurrentVersion\Windows, every library
+named in AppInit_DLLs (separated by spaces or commas) is loaded into each
+process that loads user32, as Windows does.
+
+---
+--- a/dlls/kernelbase/loader.c
++++ b/dlls/kernelbase/loader.c
+@@ -26,6 +26,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winnls.h"
++#include "winreg.h"
+ #include "winternl.h"
+ #include "ddk/ntddk.h"
+ #include "kernelbase.h"
+@@ -600,7 +601,33 @@
+  */
+ void WINAPI LoadAppInitDlls(void)
+ {
++    static const WCHAR keyW[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows";
++    WCHAR list[1024], *name, *end;
++    DWORD load = 0, size = sizeof(load);
++    HKEY key;
++
+     TRACE( "\n" );
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, keyW, 0, KEY_QUERY_VALUE, &key )) return;
++    if (!RegQueryValueExW( key, L"LoadAppInit_DLLs", NULL, NULL, (BYTE *)&load, &size ) && load)
++    {
++        size = sizeof(list) - sizeof(WCHAR);
++        if (!RegQueryValueExW( key, L"AppInit_DLLs", NULL, NULL, (BYTE *)list, &size ))
++        {
++            list[size / sizeof(WCHAR)] = 0;
++            /* names are separated by spaces or commas */
++            for (name = list; *name; name = end)
++            {
++                while (*name == ' ' || *name == ',') name++;
++                for (end = name; *end && *end != ' ' && *end != ','; end++) ;
++                if (*end) *end++ = 0;
++                if (!*name) continue;
++                TRACE( "loading %s\n", debugstr_w(name) );
++                if (!LoadLibraryW( name )) WARN( "failed to load %s, error %lu\n", debugstr_w(name), GetLastError() );
++            }
++        }
++    }
++    RegCloseKey( key );
+ }
+ 
+ 
+--- a/dlls/user32/user_main.c
++++ b/dlls/user32/user_main.c
+@@ -31,6 +31,8 @@
+ 
+ HMODULE user32_module = 0;
+ 
++extern void WINAPI LoadAppInitDlls(void);
++
+ extern void WDML_NotifyThreadDetach(void);
+ 
+ 
+@@ -243,7 +245,10 @@
+         user32_module = inst;
+         ret = process_attach();
+         if(ret)
++        {
+             imm32_module = LoadLibraryW(L"imm32.dll");
++            LoadAppInitDlls();
++        }
+         break;
+     case DLL_THREAD_DETACH:
+         thread_detach();

@@ -60,8 +60,9 @@ package_kvantum-qt5() {
 # focus cross-fade, smooth label text, all of it in the qt5 style too,
 # control parts on whole pixels of a screen scaled between whole steps, in the qt6 style,
 # room for the text of list items whose delegate measures them itself, in the qt6 style,
-# and the menu panels and spin box fields of qt quick, in the qt6 style
-pkgrel+=.15
+# the menu panels and spin box fields of qt quick, in the qt6 style,
+# and fades that hold still between equal states and move at the screen's pace, in both styles
+pkgrel+=.16
 # the smooth text check draws a glyph only a colour font has
 checkdepends+=(noto-fonts-emoji)
 source+=(kvantum-text-gradient.patch kvantum-gradient-test.cpp
@@ -73,7 +74,8 @@ source+=(kvantum-text-gradient.patch kvantum-gradient-test.cpp
          kvantum-qt5.patch
          kvantum-whole-pixels.patch kvantum-whole-pixel-test.cpp
          kvantum-measured-items.patch kvantum-measured-items-test.cpp
-         kvantum-quick-controls.patch kvantum-quick-test.cpp)
+         kvantum-quick-controls.patch kvantum-quick-test.cpp
+         kvantum-steady-fade.patch kvantum-steady-fade-test.cpp)
 sha256sums+=('a651737268bddd4b97c942e7276799726a741ce282326cc2ff001f87d9256158'
              '7aa7c29eca17b7fc1db33cf99ab664db0aa33f879198f3a69f03993d53ce3f22'
              '9fa4491fff73733ee7af25594fc8c21bffcad2380f4e11a751c6817e8269cdb0'
@@ -92,7 +94,9 @@ sha256sums+=('a651737268bddd4b97c942e7276799726a741ce282326cc2ff001f87d9256158'
              '522637eba45f15decd47f60b93ffb3a095c4b042922c2ceff9f2c65e0da8370f'
              '49f6137d16b7c0d08877ecc07734c7a4c9b474dc4c291de5e452a9c4924879fc'
              '73e7eaec11827a1c8686a34df91d64c11dce9c24dce3a1c84a695b5489f91312'
-             '1de71112615eb5ec41ecd90c48c7d92c25ea631adb612242a8f7dd2666f36f1b')
+             '1de71112615eb5ec41ecd90c48c7d92c25ea631adb612242a8f7dd2666f36f1b'
+             '6336315096a3cb31b74f78d184dcb16e792d448aeab41cea2d7c812c363f3da3'
+             '1d86036006b4ef4f08571ef57986aa5761087ca073fd830e96c18809b60de619')
 prepare() {
   patch -d Kvantum -p1 < kvantum-text-gradient.patch
   patch -d Kvantum -p1 < kvantum-mavericks-controls.patch
@@ -104,13 +108,14 @@ prepare() {
   patch -d Kvantum -p1 < kvantum-whole-pixels.patch
   patch -d Kvantum -p1 < kvantum-measured-items.patch
   patch -d Kvantum -p1 < kvantum-quick-controls.patch
+  patch -d Kvantum -p1 < kvantum-steady-fade.patch
 }
 # draws labels and control parts through the built style, the gradient pass line is the rebuild's marker
 check() {
   ulimit -c 0
   local dir test qt rc=0 old=0
   for qt in 6 5; do
-    for test in gradient mavericks icon toolbar-sep crossfade-focus smooth whole-pixel measured-items quick; do
+    for test in gradient mavericks icon toolbar-sep crossfade-focus steady-fade smooth whole-pixel measured-items quick; do
       [ $qt = 5 ] && [[ $test = whole-pixel || $test = measured-items || $test = quick ]] && continue
       dir=$(mktemp -d -p /tmp) || return 1
       mkdir -p "$dir/plugins/styles" "$dir/config"
@@ -121,6 +126,6 @@ check() {
       rm -rf "$dir"
     done
   done
-  [ $old = 0 ] && echo "[qt5] result=PASS checks=6"
+  [ $old = 0 ] && echo "[qt5] result=PASS checks=7"
   return $rc
 }
