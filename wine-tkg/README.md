@@ -11,6 +11,8 @@ Patches that make Windows programs fit the `larsoyd` branch of [Mavernix](https:
 | `0019` | Text has the weight it has in GTK and Qt programs |
 | `0020` | Loads `AppInit_DLLs`, which Mavernix uses to move menus before a window first shows |
 | `0021`, `0022` | A tiled window leaves no old scroll bars behind while it is resized, and keeps up with the drag |
+| `0023` | A window dragged off a tile, or taken out of full screen or maximized, gets its earlier size back |
+| `0024` | A window keeps its size on the desktop when it moves to a screen with another scale |
 
 `wine-version` names the Wine these were last built and used with. On another version a patch may not apply.
 

@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] winewayland: keep a window as large on another scale
+
+A window's Win32 rect is in device pixels, so with the scale of another screen
+it grew or shrank on the desktop by the ratio of the two scales. Let its own
+thread take the new scale together with the size that keeps it as large as it
+was, and show it once that is painted.
+
+The first scale a window is told is the one it opened at, resizing it then
+would shrink a program that remembers its size a little more at every start.
+A window that can't be resized keeps its pixels as before.
+---
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -236,11 +236,31 @@
+     struct wayland_surface *surface;
+     double scale = scale_fixed / 120.0;
+     HWND hwnd = user_data;
++    BOOL first;
+ 
+     TRACE("hwnd=%p scale=%lf\n", hwnd, scale);
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return;
+-    if (!(surface = data->wayland_surface) || scale == surface->window.scale)
++    if (!(surface = data->wayland_surface))
++    {
++        wayland_win_data_release(data);
++        return;
++    }
++
++    first = !surface->preferred_scale;
++    surface->preferred_scale = scale;
++
++    /* The Win32 rect is in device pixels. The first scale is the one the window
++     * opens at, with a later one a window that can be resized keeps its size on
++     * the desktop, which its own thread sees to. */
++    if (!first && wayland_surface_is_toplevel(surface) && data->resizeable)
++    {
++        wayland_win_data_release(data);
++        NtUserPostMessage(hwnd, WM_WAYLAND_RESCALE, 0, 0);
++        return;
++    }
++
++    if (scale == surface->window.scale)
+     {
+         wayland_win_data_release(data);
+         return;
+@@ -420,6 +440,7 @@
+                                                   double initial_scale)
+ {
+     surface->window.scale = initial_scale;
++    surface->preferred_scale = 0;
+ 
+     if (!process_wayland.wp_fractional_scale_manager_v1) return;
+ 
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -74,6 +74,7 @@
+     WM_WAYLAND_CONFIGURE,
+     WM_WAYLAND_SET_FOREGROUND,
+     WM_WAYLAND_SHOW_RESIZE,
++    WM_WAYLAND_RESCALE,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -319,6 +320,8 @@
+     struct wayland_window_config window;
+     int content_width, content_height;
+     HCURSOR hcursor;
++    /* the scale the compositor last asked for, 0 before the first */
++    double preferred_scale;
+ };
+ 
+ /**********************************************************************
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -721,6 +721,41 @@
+     }
+ }
+ 
++/* takes the scale of another screen together with the size that keeps the window as large as it was */
++static void wayland_rescale_window(HWND hwnd)
++{
++    struct wayland_surface *surface;
++    struct wayland_win_data *data;
++    RECT rect;
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (!(surface = data->wayland_surface) || !wayland_surface_is_toplevel(surface) ||
++        !surface->preferred_scale || surface->preferred_scale == surface->window.scale)
++    {
++        wayland_win_data_release(data);
++        return;
++    }
++
++    data->painting_resize = TRUE;
++    rect = map_rect_to_surface(surface, data->rects.visible);
++    OffsetRect(&rect, -rect.left, -rect.top);
++    surface->window.scale = surface->preferred_scale;
++    update_client_surfaces(hwnd);
++
++    rect = map_rect_from_surface(surface, rect);
++    OffsetRect(&rect, data->rects.visible.left, data->rects.visible.top);
++    rect = window_rect_from_visible(&data->rects, rect);
++    wayland_win_data_release(data);
++
++    TRACE("hwnd=%p rect=%s\n", hwnd, wine_dbgstr_rect(&rect));
++
++    /* only reached before the end of this function by a program that runs its own message loop */
++    NtUserPostMessage(hwnd, WM_WAYLAND_SHOW_RESIZE, 0, 0);
++    NtUserSetRawWindowPos(hwnd, rect, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE, FALSE);
++    paint_thread_windows(hwnd);
++    wayland_show_resize(hwnd);
++}
++
+ /**********************************************************************
+  *           WAYLAND_WindowMessage
+  */
+@@ -737,6 +772,9 @@
+     case WM_WAYLAND_SHOW_RESIZE:
+         wayland_show_resize(hwnd);
+         return 0;
++    case WM_WAYLAND_RESCALE:
++        wayland_rescale_window(hwnd);
++        return 0;
+     case WM_WAYLAND_SET_FOREGROUND:
+         NtUserSetForegroundWindowInternal(hwnd);
+         return 0;

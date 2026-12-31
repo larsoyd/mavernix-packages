@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larsoyd <okstudios96@gmail.com>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] winewayland: give a window its size back after a tile
+
+A size without a state is ignored, so a window that the compositor took out of
+a tile, or out of the maximized or fullscreen state, kept the size of that
+state. The compositor had already moved on to the earlier size and jumped back
+once the window answered. Follow the size when the compositor ends such a
+state. A program that ends it by itself has another size by then and keeps it.
+---
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -543,6 +543,18 @@
+     free(list);
+ }
+ 
++/* Whether the compositor takes a window out of a state that had set its size.
++ * A program that leaves such a state by itself has picked another size already. */
++static BOOL compositor_ends_sized_state(struct wayland_surface *surface)
++{
++    RECT given = map_rect_from_surface(surface, surface->current.rect), *now = &surface->window.rect;
++
++    if (surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
++        return given.right - given.left == now->right - now->left && given.bottom - given.top == now->bottom - now->top;
++
++    return !!(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_TILED);
++}
++
+ static void wayland_configure_window(HWND hwnd)
+ {
+     struct wayland_surface *surface;
+@@ -584,8 +596,9 @@
+ 
+     state = surface->processing.state;
+     /* Ignore size hints if we don't have a state that requires strict
+-     * size adherence, in order to avoid spurious resizes. */
+-    if (state)
++     * size adherence, in order to avoid spurious resizes. A window that is
++     * taken out of such a state gets its earlier size back with it. */
++    if (state || compositor_ends_sized_state(surface))
+     {
+         width = surface->processing.rect.right - surface->processing.rect.left;
+         height = surface->processing.rect.bottom - surface->processing.rect.top;

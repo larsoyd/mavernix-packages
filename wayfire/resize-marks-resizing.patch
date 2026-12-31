@@ -1,48 +1,102 @@
 diff --git a/plugins/single_plugins/resize.cpp b/plugins/single_plugins/resize.cpp
-index 76d9bf8..c6b4018 100644
+index 76d9bf82..7b5d5848 100644
 --- a/plugins/single_plugins/resize.cpp
 +++ b/plugins/single_plugins/resize.cpp
-@@ -14,6 +14,9 @@
+@@ -14,6 +14,51 @@
  #include <wayfire/plugins/wobbly/wobbly-signal.hpp>
  #include <wayfire/nonstd/wlroots-full.hpp>
  #include <wlr/util/edges.h>
 +extern "C" {
 +#include <wlr/types/wlr_xdg_shell.h>
 +}
++
++static void set_resizing(wayfire_toplevel_view view, bool resizing)
++{
++    auto surface  = view->get_wlr_surface();
++    auto toplevel = surface ? wlr_xdg_toplevel_try_from_wlr_surface(surface) : nullptr;
++    if (toplevel)
++    {
++        wlr_xdg_toplevel_set_resizing(toplevel, resizing);
++    }
++}
++
++// Tells the client that its resize is over, once the transaction with the last size is applied.
++class resize_end_t : public wf::txn::transaction_object_t
++{
++    std::weak_ptr<wf::toplevel_view_interface_t> resized;
++    std::shared_ptr<wayfire_toplevel_view> in_hand;
++
++  public:
++    resize_end_t(wayfire_toplevel_view view, std::shared_ptr<wayfire_toplevel_view> in_hand) :
++        resized(view->weak_from_this()), in_hand(in_hand)
++    {}
++
++    std::string stringify() const override
++    {
++        return "resize-end";
++    }
++
++    void commit() override
++    {
++        wf::txn::emit_object_ready(this);
++    }
++
++    void apply() override
++    {
++        wayfire_toplevel_view view{resized.lock().get()};
++        // the next resize of the same window may have begun
++        if (view && (*in_hand != view))
++        {
++            set_resizing(view, false);
++        }
++    }
++};
  
  class wayfire_resize : public wf::per_output_plugin_instance_t, public wf::pointer_interaction_t,
      public wf::touch_interaction_t
-@@ -201,6 +204,17 @@ class wayfire_resize : public wf::per_output_plugin_instance_t, public wf::point
+@@ -54,6 +99,8 @@ class wayfire_resize : public wf::per_output_plugin_instance_t, public wf::point
+     wf::button_callback activate_binding_preserve_aspect;
+ 
+     wayfire_toplevel_view view;
++    // the window being resized now, shared with the ends that are still on their way
++    std::shared_ptr<wayfire_toplevel_view> in_hand = std::make_shared<wayfire_toplevel_view>();
+ 
+     bool was_client_request, is_using_touch;
+     bool preserve_aspect = false;
+@@ -201,6 +248,19 @@ class wayfire_resize : public wf::per_output_plugin_instance_t, public wf::point
          return edges;
      }
  
 +    // a client may take a configured size only while it is told a resize goes on, as wine does
-+    void set_resizing(bool resizing)
++    void end_resizing()
 +    {
-+        auto surface  = view ? view->get_wlr_surface() : nullptr;
-+        auto toplevel = surface ? wlr_xdg_toplevel_try_from_wlr_surface(surface) : nullptr;
-+        if (toplevel)
++        *in_hand = nullptr;
++        if (view)
 +        {
-+            wlr_xdg_toplevel_set_resizing(toplevel, resizing);
++            auto tx = wf::txn::transaction_t::create();
++            tx->add_object(view->toplevel());
++            tx->add_object(std::make_shared<resize_end_t>(view, in_hand));
++            wf::get_core().tx_manager->schedule_transaction(std::move(tx));
 +        }
 +    }
 +
      bool initiate(wayfire_toplevel_view view, uint32_t forced_edges = 0)
      {
          if (!view || (view->role == wf::VIEW_ROLE_DESKTOP_ENVIRONMENT) ||
-@@ -235,6 +249,7 @@ class wayfire_resize : public wf::per_output_plugin_instance_t, public wf::point
+@@ -235,6 +295,8 @@ class wayfire_resize : public wf::per_output_plugin_instance_t, public wf::point
          }
  
          this->view = view;
-+        set_resizing(true);
++        *in_hand   = view;
++        set_resizing(view, true);
  
          auto og = view->get_bounding_box();
          int anchor_x = og.x;
-@@ -268,6 +283,7 @@ class wayfire_resize : public wf::per_output_plugin_instance_t, public wf::point
+@@ -266,6 +328,7 @@ class wayfire_resize : public wf::per_output_plugin_instance_t, public wf::point
+         input_grab->ungrab_input();
+         output->deactivate_plugin(&grab_interface);
  
++        end_resizing();
          if (view)
          {
-+            set_resizing(false);
              end_wobbly(view);
- 
-             wf::view_change_workspace_signal workspace_may_changed;

@@ -54,6 +54,16 @@ resize the view is null and the compositor segfaults, after an earlier resize th
 previous window gets resized by the jump. The patch clears the view before the
 grab and ignores motion until the resize is set up.
 
+## `resize-marks-resizing.patch`
+
+Targets `v0.11.0`. Upstream master does not send the resizing state either.
+
+A client may take a configured size only while it is told that a resize goes on, as
+Wine does. The plugin says so from the grab on. The end goes into the same
+transaction as the last size and is sent once that is applied: sent at the release
+it overtook the last size, and a Notepad++ let go in full motion stayed up to 50 px
+short. A resize of the same window that began meanwhile keeps its mark.
+
 ## `hidden-cursor-keeps-request.patch`
 
 Targets `v0.11.0`. Upstream master drops the requests the same way.

@@ -88,7 +88,7 @@ package() {
 }
 
 # local fixes, one patch each, the faults they fix are in pkg.conf
-pkgrel+=.108
+pkgrel+=.109
 depends+=(wlroots0.20-fifo-v1)
 source+=(preferred-scale-round-up.patch wayfire-fifo-v1.patch grid-keep-fullscreen.patch
          xwayland-keep-scale-until-redraw.patch xwayland-one-scale.patch spawn-without-fork.patch
@@ -108,7 +108,7 @@ b2sums+=(8bcea1ae832d6fd413029bc43c10caac8620a57dae2f05143e35968cd533f8037c48f51
          5451fc5c8ad1c5c9a324809fac84bedafe2d526e7d2361ff5371a37aa3fe0b0684039e830d22f9db9d1f6a5f7251f88a7d06259abee684d40750d3dab36d6273
          b83363943d1f3d9cfa3ff74be7f800614393c25706c533ca03d84cb7268c8db73b604153dc5f8855de93bf5b16ba2f058f7ee51d97fb2bb15f4be59da0ed7881
          c3204ecd972290e93f2b4fc441eb3cb2eccf30d176efa70bc9acc316d0a4b659475676641b36ada9f0f1bea745b01080ad6452bb18ef7dffcec2d948b7f318c9
-         124bf56ec7966130af3be264410e8aa3d599ca780557abb9f61e41879a9cdcf1a28f4c0581eca0dc3f4a66d29be2ddb6fde0679e061c4bb3f9257e93b363b8af
+         acb1c5450c6f40075909cf0212940af9a5e6c1f5b50d542fdeee87ff9c390a431edfc375d66038460c7a8ecc5da503217cb018a6f173579901ee0974c2152346
          5bd552dda3debed461fda6d3d2a9b1a7d05cf849e7d169344fec3b7cf8c4c297def9c727d06ea486b140dd138cff79aeb6cba70bf98361bb9b06a0e3bc4d0452
          67a95740101185c51357e9bb4f2bd36b40684ea82533d6d3e9d0cd87fae92d483ecb235bbf99ac6e372961e044608bcce9dd33bada3a643d45347bd39854b99c
          c0105567e81a52af5afe1c143f3fc3c21ce0103c3771053a0ee68cb940635060c93e870d009dfefb560fc3d3d5dcdef04f63bce19df7c3647775264f5a144515
