@@ -1,0 +1,189 @@
+diff -ru a/Kvantum/style/Kvantum.cpp b/Kvantum/style/Kvantum.cpp
+--- a/Kvantum/style/Kvantum.cpp
++++ b/Kvantum/style/Kvantum.cpp
+@@ -5902,7 +5902,9 @@
+                       || (qobject_cast<QComboBox*>(field) && static_cast<QComboBox*>(field)->isEditable());
+   const bool isKeyControl = (qobject_cast<QAbstractButton*>(field) || qobject_cast<QComboBox*>(field))
+                             && field->property("_kv_key_focus").toBool();
+-  if (!isText && !isKeyControl)
++  /* a field can say that it draws a ring of its own, combo boxes never have this attribute */
++  const bool ownRing = isText && !qobject_cast<QComboBox*>(field) && !field->testAttribute(Qt::WA_MacShowFocusRect);
++  if ((!isText && !isKeyControl) || ownRing)
+   {
+     clearRing();
+     return;
+@@ -5912,10 +5914,20 @@
+     clearRing();
+     return;
+   }
++  /* a stepper that stands apart stays outside the ring */
++  if (qobject_cast<QAbstractSpinBox*>(field) && hasSpinStepper(nullptr, field))
++  {
++    if (QLineEdit *edit = field->findChild<QLineEdit*>(QString(), Qt::FindDirectChildrenOnly))
++      field = edit;
++  }
+   if (textFocusRing_ && textFocusRing_->widget() == field)
+     return;
++  /* where the parent would cut the ring, a parent further up holds it */
++  const int bands = tspec_.text_focus_ring;
++  const bool above = !field->parentWidget()->rect().contains(field->geometry().adjusted(-bands, -bands, bands, bands));
+   clearRing();
+   textFocusRing_ = new QFocusFrame(field);
++  textFocusRing_->setProperty("_kv_ring_above", above);
+   textFocusRing_->installEventFilter(this);
+   textFocusRing_->setWidget(field);
+   if (field->inherits("QCheckBox") || field->inherits("QRadioButton"))
+@@ -7084,9 +7096,19 @@
+         QStyleOptionComboBox o(*opt);
+         if ((option->state & State_MouseOver) && !status.startsWith(KL1("focused")))
+           o.state = o.state & ~QStyle::State_MouseOver; // hover bug
++        /* a text longer than its room takes the gap before the arrow, then ends in dots */
++        QString txt = opt->currentText;
++        const int iconRoom = opt->currentIcon.isNull() ? 0 : opt->iconSize.width() + lspec.tispace;
++        if (!txt.isEmpty() && textSize(F,txt).width() > labelRect(r,fspec,lspec).width() - iconRoom)
++        {
++          (opt->direction == Qt::RightToLeft ? lspec.left : lspec.right) = 0;
++          const int room = qMax(labelRect(r,fspec,lspec).width() - iconRoom, 0);
++          if (textSize(F,txt).width() > room)
++            txt = makeTextElided(QFontMetrics(F), txt, room);
++        }
+         renderLabel(&o,painter,r,
+                     fspec,lspec,
+-                    talign,opt->currentText,QPalette::ButtonText,
++                    talign,txt,QPalette::ButtonText,
+                     state,
+                     isInactive,
+                     getPixmapFromIcon(opt->currentIcon, getIconMode(state,isInactive,lspec), iconstate, opt->iconSize, widget, painter),
+@@ -14084,6 +14106,10 @@
+                                      Perhaps because of its use in qapplication.cpp. */
+ 
+   switch (hint) {
++    /* see followTextFocus() */
++    case SH_FocusFrame_AboveWidget :
++      return widget && widget->property("_kv_ring_above").toBool();
++
+     case SH_EtchDisabledText :
+     case SH_DitherDisabledText :
+     case SH_Menu_AllowActiveAndDisabled :
+@@ -16372,6 +16398,14 @@
+             // without a line edit the text goes right into this rectangle
+             const int margin = widget ? 0 : spinFieldMargin();
+             r = QRect(x+margin, y, w-sw-SPIN_STEPPER_GAP-2*margin, h);
++            /* beside a taller stepper the field keeps the height of other fields */
++            if (widget && h <= tspec_.spin_stepper_height && !hasParent(widget, "QAbstractItemView"))
++            {
++              const int fh = qMin(h, sizeCalculated(widget->font(),getFrameSpec(KSL("LineEdit")),
++                                                    getLabelSpec(KSL("LineEdit")),getSizeSpec(KSL("LineEdit")),
++                                                    KSL("W"),QSize()).height());
++              r = QRect(r.x(), y + (h-fh)/2, r.width(), fh);
++            }
+             break;
+           }
+           case SC_SpinBoxUp : r = QRect(x+w-sw, top, sw, sh/2); break;
+diff -ru a/Kvantum/style/qt5/Kvantum5.cpp b/Kvantum/style/qt5/Kvantum5.cpp
+--- a/Kvantum/style/qt5/Kvantum5.cpp
++++ b/Kvantum/style/qt5/Kvantum5.cpp
+@@ -5742,7 +5742,9 @@
+                       || (qobject_cast<QComboBox*>(field) && static_cast<QComboBox*>(field)->isEditable());
+   const bool isKeyControl = (qobject_cast<QAbstractButton*>(field) || qobject_cast<QComboBox*>(field))
+                             && field->property("_kv_key_focus").toBool();
+-  if (!isText && !isKeyControl)
++  /* a field can say that it draws a ring of its own, combo boxes never have this attribute */
++  const bool ownRing = isText && !qobject_cast<QComboBox*>(field) && !field->testAttribute(Qt::WA_MacShowFocusRect);
++  if ((!isText && !isKeyControl) || ownRing)
+   {
+     clearRing();
+     return;
+@@ -5752,10 +5754,20 @@
+     clearRing();
+     return;
+   }
++  /* a stepper that stands apart stays outside the ring */
++  if (qobject_cast<QAbstractSpinBox*>(field) && hasSpinStepper(nullptr, field))
++  {
++    if (QLineEdit *edit = field->findChild<QLineEdit*>(QString(), Qt::FindDirectChildrenOnly))
++      field = edit;
++  }
+   if (textFocusRing_ && textFocusRing_->widget() == field)
+     return;
++  /* where the parent would cut the ring, a parent further up holds it */
++  const int bands = tspec_.text_focus_ring;
++  const bool above = !field->parentWidget()->rect().contains(field->geometry().adjusted(-bands, -bands, bands, bands));
+   clearRing();
+   textFocusRing_ = new QFocusFrame(field);
++  textFocusRing_->setProperty("_kv_ring_above", above);
+   textFocusRing_->installEventFilter(this);
+   textFocusRing_->setWidget(field);
+   if (field->inherits("QCheckBox") || field->inherits("QRadioButton"))
+@@ -6924,9 +6936,19 @@
+         QStyleOptionComboBox o(*opt);
+         if ((option->state & State_MouseOver) && !status.startsWith(QLatin1String("focused")))
+           o.state = o.state & ~QStyle::State_MouseOver; // hover bug
++        /* a text longer than its room takes the gap before the arrow, then ends in dots */
++        QString txt = opt->currentText;
++        const int iconRoom = opt->currentIcon.isNull() ? 0 : opt->iconSize.width() + lspec.tispace;
++        if (!txt.isEmpty() && textSize(F,txt).width() > labelRect(r,fspec,lspec).width() - iconRoom)
++        {
++          (opt->direction == Qt::RightToLeft ? lspec.left : lspec.right) = 0;
++          const int room = qMax(labelRect(r,fspec,lspec).width() - iconRoom, 0);
++          if (textSize(F,txt).width() > room)
++            txt = makeTextElided(QFontMetrics(F), txt, room);
++        }
+         renderLabel(&o,painter,r,
+                     fspec,lspec,
+-                    talign,opt->currentText,QPalette::ButtonText,
++                    talign,txt,QPalette::ButtonText,
+                     state,
+                     isInactive,
+                     getPixmapFromIcon(opt->currentIcon, getIconMode(state,isInactive,lspec), iconstate, opt->iconSize),
+@@ -13926,6 +13948,10 @@
+                                      Perhaps because of its use in qapplication.cpp. */
+ 
+   switch (hint) {
++    /* see followTextFocus() */
++    case SH_FocusFrame_AboveWidget :
++      return widget && widget->property("_kv_ring_above").toBool();
++
+     case SH_EtchDisabledText :
+     case SH_DitherDisabledText :
+     case SH_Menu_AllowActiveAndDisabled :
+@@ -16194,7 +16220,19 @@
+         QRect r;
+         switch (subControl) {
+           case SC_SpinBoxFrame : return option->rect;
+-          case SC_SpinBoxEditField : r = QRect(x, y, w-sw-SPIN_STEPPER_GAP, h); break;
++          case SC_SpinBoxEditField : {
++            r = QRect(x, y, w-sw-SPIN_STEPPER_GAP, h);
++            /* beside a taller stepper the field keeps the height of other fields */
++            if (widget && h <= tspec_.spin_stepper_height && !hasParent(widget, "QAbstractItemView"))
++            {
++              const int fh = qMin(h, sizeCalculated(widget->font(),getFrameSpec(QStringLiteral("LineEdit")),
++                                                    getLabelSpec(QStringLiteral("LineEdit")),
++                                                    getSizeSpec(QStringLiteral("LineEdit")),
++                                                    QStringLiteral("W"),QSize()).height());
++              r = QRect(r.x(), y + (h-fh)/2, r.width(), fh);
++            }
++            break;
++          }
+           case SC_SpinBoxUp : r = QRect(x+w-sw, top, sw, sh/2); break;
+           case SC_SpinBoxDown : r = QRect(x+w-sw, top+sh/2, sw, sh-sh/2); break;
+           default : return QRect();
+diff -ru a/Kvantum/style/smoothtext.cpp b/Kvantum/style/smoothtext.cpp
+--- a/Kvantum/style/smoothtext.cpp
++++ b/Kvantum/style/smoothtext.cpp
+@@ -490,7 +490,14 @@
+ 
+   const int fall = shadow.isValid() ? std::max(qRound(drop * scale), 0) : 0;
+   const QPoint corner(int(std::round(left)) - margin, baseline - line.ascent - margin);
+-  const QRect box = QRect(corner, QSize(mask.width, mask.height + fall)) & target->rect();
++  QRect box = QRect(corner, QSize(mask.width, mask.height + fall)) & target->rect();
++  /* like the painter's own, a text wider than its rectangle is cut at the sides */
++  if (!(alignment & Qt::TextDontClip) && (stock.left() < rect.left() || stock.right() > rect.right()))
++  {
++    const QRect slot = toDevice.mapRect(QRectF(rect)).toAlignedRect();
++    box.setLeft(qMax(box.left(), slot.left()));
++    box.setRight(qMin(box.right(), slot.right()));
++  }
+   if (box.isEmpty())
+     return true;
+ 
