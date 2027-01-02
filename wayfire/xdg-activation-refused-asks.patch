@@ -1,0 +1,46 @@
+--- a/plugins/protocols/xdg-activation.cpp	2027-01-02 06:30:25.775442501 +0100
++++ b/plugins/protocols/xdg-activation.cpp	2027-01-02 06:30:39.439952978 +0100
+@@ -7,6 +7,7 @@
+ #include <wayfire/toplevel-view.hpp>
+ #include <wayfire/nonstd/wlroots-full.hpp>
+ #include <wayfire/window-manager.hpp>
++#include <wayfire/seat.hpp>
+ #include <wayfire/util.hpp>
+ #include "config.h"
+ 
+@@ -58,6 +59,19 @@
+         return "app_id=" + (view ? view->get_app_id() : std::string("none")) + " pid=" + std::to_string(pid);
+     }
+ 
++    // a window that may not come forward wants attention instead, as an X11 one does with its urgency hint
++    static void ask_for_attention(wlr_surface *surface)
++    {
++        wf::view_hints_changed_signal data;
++        data.view = wf::wl_surface_to_wayfire_view(surface->resource);
++        data.demands_attention = true;
++        if (data.view && data.view->is_mapped() && (data.view != wf::get_core().seat->get_active_view()))
++        {
++            data.view->emit(&data);
++            wf::get_core().emit(&data);
++        }
++    }
++
+     void set_callbacks()
+     {
+         xdg_activation_request_activate.set_callback([this] (void *data)
+@@ -67,12 +81,14 @@
+             if (!event->token->seat)
+             {
+                 LOGI("Denying focus request, token was rejected at creation, for ", describe(event->surface));
++                ask_for_attention(event->surface);
+                 return;
+             }
+ 
+             if (only_last_token && (event->token != last_token))
+             {
+-                LOGI("Denying focus request, token is expired");
++                LOGI("Denying focus request, token is expired, for ", describe(event->surface));
++                ask_for_attention(event->surface);
+                 return;
+             }
+ 

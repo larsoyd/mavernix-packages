@@ -182,6 +182,16 @@ give focus to a view without focus surface!" and dropped the request. The window
 still got the focus when it mapped, which Wayfire does for every new window. The
 patch leaves the request to the map.
 
+## `xdg-activation-refused-asks.patch`
+
+Targets `v0.11.0`, after `xdg-activation-before-map.patch`.
+
+Wayfire drops a focus request it refuses and only writes it to the log. X11 programs
+can set their urgency hint instead, a Wayland program has nothing else to ask with.
+The patch reports a refused request the way Wayfire reports that hint, as a change of
+hints that demands attention, so a dock can bounce the icon. A window already in front
+and one that has not drawn yet are left out.
+
 ## `steam-page-resize.patch`
 
 Targets `v0.11.0`, after `xwayland-keep-scale-until-redraw.patch`.
