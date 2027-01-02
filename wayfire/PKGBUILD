@@ -88,7 +88,7 @@ package() {
 }
 
 # local fixes, one patch each, the faults they fix are in pkg.conf
-pkgrel+=.109
+pkgrel+=.110
 depends+=(wlroots0.20-fifo-v1)
 source+=(preferred-scale-round-up.patch wayfire-fifo-v1.patch grid-keep-fullscreen.patch
          xwayland-keep-scale-until-redraw.patch xwayland-one-scale.patch spawn-without-fork.patch
@@ -97,7 +97,7 @@ source+=(preferred-scale-round-up.patch wayfire-fifo-v1.patch grid-keep-fullscre
          dnd-grab-ends-on-release.patch drag-follows-window.patch xwayland-root-cursor.patch
          aux-render-target-color-transform.patch minimize-hint-other-output.patch
          animate-empty-type-none.patch kde-appmenu-before-map.patch xdg-activation-name-client.patch
-         xdg-activation-before-map.patch)
+         xdg-activation-before-map.patch steam-page-resize.patch)
 b2sums+=(8bcea1ae832d6fd413029bc43c10caac8620a57dae2f05143e35968cd533f8037c48f516d0f3cd1862a7f5cb3c079b5dcf579801c444453b4932ec4af83b66bd
          cc164e3b5e4ccfe602ac45a5ed1c204974b6e24840c0a3115f44afc713ebf7b2da9328fe246f385b1cc221769ef24fb61992675379c39a65d21d87ed672a2dba
          fe876fb48a5ccbc76ec6e5b86c96192e4a9d0ccf34b5b16bcc411bc935903e3e67a81ebe7d28d7022d62038a7f0181e0be381b6eab869ba766acdbffeefc2472
@@ -117,7 +117,8 @@ b2sums+=(8bcea1ae832d6fd413029bc43c10caac8620a57dae2f05143e35968cd533f8037c48f51
          1ddf759bb16e5b039ec7e17458ef888edeca6860ae9755f8336e2c9f96cdeaa73baac52c287e28be71068ff15565fb16a73c9df4c901480382b073029d3e5354
          e81f0eb8e19bb264a39d9cb9dd82a649f6d3a4ae002a59b08f2f5f20c7d58d7c00c372452f079f18577ac05dd304db5e55df4f605500815f6f23735c0b34e9bf
          6d50595f4374c677aae82463e477b635759a6bfea1f2fb22f13c386d296fc470ba07e4fcd8185930c9822e72497809332bef65daf6335104dcca6ecb0e9a0ad6
-         66b69e8359d4fad0deb8a5da656fb94ae9976dbe096f24fd672b9ec34d7b9a4737d4e607750a1a4aa1969884883c73c1447eeb3142d9ac14a8eaba489c825051)
+         66b69e8359d4fad0deb8a5da656fb94ae9976dbe096f24fd672b9ec34d7b9a4737d4e607750a1a4aa1969884883c73c1447eeb3142d9ac14a8eaba489c825051
+         268a0df40fdffece90d891bb2741d6757bf917a7273a737019043caba694e931f6efab2c3ff848f931852a33757a4c8f1d37250d791dc8f7d2eda9f196a72fcb)
 eval "_orig_$(declare -f prepare)"
 prepare() {
   _orig_prepare
@@ -142,4 +143,5 @@ prepare() {
   patch -Np1 -i "$srcdir/kde-appmenu-before-map.patch"
   patch -Np1 -i "$srcdir/xdg-activation-name-client.patch"
   patch -Np1 -i "$srcdir/xdg-activation-before-map.patch"
+  patch -Np1 -i "$srcdir/steam-page-resize.patch"
 }

@@ -181,3 +181,15 @@ Wayfire asked to focus a view that had no surface to focus, logged "Attempting t
 give focus to a view without focus surface!" and dropped the request. The window
 still got the focus when it mapped, which Wayfire does for every new window. The
 patch leaves the request to the map.
+
+## `steam-page-resize.patch`
+
+Targets `v0.11.0`, after `xwayland-keep-scale-until-redraw.patch`.
+
+Steam draws its page in an X11 window put inside its own, and passes a new size on
+to it only about every 100 ms. While the window was dragged larger, the new part was
+see-through and then black until the page caught up. The patch gives the page window
+its size together with the outer one, and keeps the old picture until the new part
+holds something other than black. It waits no longer than any resize does, and stops
+waiting for a page that stays black there. Only windows of class `steam` from
+`steamwebhelper` are touched.

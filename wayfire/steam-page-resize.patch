@@ -1,0 +1,306 @@
+diff --git a/src/view/view-impl.hpp b/src/view/view-impl.hpp
+index 91c70f2..7b65f1b 100644
+--- a/src/view/view-impl.hpp
++++ b/src/view/view-impl.hpp
+@@ -71,6 +71,7 @@ void fini_xwayland();
+ void fini_layer_shell();
+ 
+ std::string xwayland_get_display();
++wlr_xwayland *xwayland_get_handle();
+ void xwayland_update_default_cursor();
+ 
+ /* Ensure that the given surface is on top of the Xwayland stack order. */
+diff --git a/src/view/xwayland.cpp b/src/view/xwayland.cpp
+index a5225ff..d3c82a5 100644
+--- a/src/view/xwayland.cpp
++++ b/src/view/xwayland.cpp
+@@ -282,6 +282,15 @@ void wf::fini_xwayland()
+ #endif
+ }
+ 
++wlr_xwayland*wf::xwayland_get_handle()
++{
++#if WF_HAS_XWAYLAND
++    return xwayland_handle;
++#else
++    return nullptr;
++#endif
++}
++
+ void wf::xwayland_update_default_cursor()
+ {
+ #if WF_HAS_XWAYLAND
+diff --git a/src/view/xwayland/xwayland-toplevel.cpp b/src/view/xwayland/xwayland-toplevel.cpp
+index eec0a74..6290a19 100644
+--- a/src/view/xwayland/xwayland-toplevel.cpp
++++ b/src/view/xwayland/xwayland-toplevel.cpp
+@@ -6,7 +6,11 @@
+ #include "../view-impl.hpp"
+ #include "wayfire/toplevel.hpp"
+ #include "core/xdg-output-management.hpp"
++#include <algorithm>
+ #include <cmath>
++#include <cstring>
++#include <vector>
++#include <drm_fourcc.h>
+ 
+ #if WF_HAS_XWAYLAND
+ 
+@@ -20,6 +24,7 @@ wf::xw::xwayland_toplevel_t::xwayland_toplevel_t(wlr_xwayland_surface *xw)
+         this->xw = NULL;
+         on_xw_destroy.disconnect();
+         on_surface_commit.disconnect();
++        look_again.disconnect();
+ 
+         // Emit the ready signal on the next idle, to give all substructures time to properly deinitialize.
+         idle_ready.run_once([&] () { emit_ready(); });
+@@ -146,10 +151,23 @@ void wf::xw::xwayland_toplevel_t::commit()
+         wf::fdimensions(_pending.geometry), _pending.margins);
+ 
+     bool wait_for_client = false;
++    look_again.disconnect();
++    looks = 0;
+     if (desired_size != current_size)
+     {
+         wait_for_client = true;
++        if (has_steam_page())
++        {
++            shown_size = get_buffer_size();
++            // a wait that ran out left the new part black, three in a row mean that the page is black there
++            shown_lit = ((ran_out > 0) && (ran_out < 3)) || corner_lit(16, 16);
++        }
++
+         reconfigure_xwayland_surface();
++        if (_current.mapped && _pending.mapped && has_steam_page())
++        {
++            resize_steam_page(xw->width, xw->height);
++        }
+     }
+ 
+     if (_pending.tiled_edges != _current.tiled_edges)
+@@ -174,6 +192,94 @@ void wf::xw::xwayland_toplevel_t::commit()
+     }
+ }
+ 
++wf::dimensions_t wf::xw::xwayland_toplevel_t::get_buffer_size()
++{
++    auto surface = main_surface ? main_surface->get_surface() : nullptr;
++    return surface ? wf::dimensions_t{surface->current.width, surface->current.height} : wf::dimensions_t{0, 0};
++}
++
++bool wf::xw::xwayland_toplevel_t::corner_lit(int width, int height)
++{
++    auto surface = main_surface ? main_surface->get_surface() : nullptr;
++    auto texture = surface ? wlr_surface_get_texture(surface) : nullptr;
++    if (!texture)
++    {
++        return true;
++    }
++
++    width  = std::clamp(width, 1, (int)texture->width);
++    height = std::clamp(height, 1, (int)texture->height);
++    std::vector<uint32_t> pixels(width * height);
++    const wlr_texture_read_pixels_options options = {
++        .data    = pixels.data(),
++        .format  = DRM_FORMAT_ARGB8888,
++        .stride  = uint32_t(width * 4),
++        .dst_x   = 0,
++        .dst_y   = 0,
++        .src_box = {(int)texture->width - width, (int)texture->height - height, width, height},
++    };
++    // a picture that cannot be read must not hold the window back
++    return !wlr_texture_read_pixels(texture, &options) ||
++        std::any_of(pixels.begin(), pixels.end(), [] (uint32_t p) { return p & 0x00ffffff; });
++}
++
++bool wf::xw::xwayland_toplevel_t::has_steam_page()
++{
++    return xw && xw->class_t && xw->instance && !strcmp(xw->class_t, "steam") &&
++           !strcmp(xw->instance, "steamwebhelper");
++}
++
++// Steam passes a new size on to its page only ten times a second
++void wf::xw::xwayland_toplevel_t::resize_steam_page(int width, int height)
++{
++    auto conn = wlr_xwayland_get_xwm_connection(wf::xwayland_get_handle());
++    const uint32_t now = wf::get_current_time();
++    if ((steam_page == XCB_NONE) || (now - steam_page_used > 250))
++    {
++        steam_page = XCB_NONE;
++        auto tree = xcb_query_tree_reply(conn, xcb_query_tree(conn, xw->window_id), nullptr);
++        for (int i = tree ? xcb_query_tree_children_length(tree) - 1 : -1; (i >= 0) && (steam_page == XCB_NONE); i--)
++        {
++            const auto child = xcb_query_tree_children(tree)[i];
++            auto state = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, child), nullptr);
++            auto box   = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, child), nullptr);
++            if (state && box && (state->map_state == XCB_MAP_STATE_VIEWABLE) && (box->x == 0) && (box->y == 0) &&
++                (box->width == shown_size.width) && (box->height == shown_size.height))
++            {
++                steam_page = child;
++            }
++
++            free(state);
++            free(box);
++        }
++
++        free(tree);
++    }
++
++    steam_page_used = now;
++    if (steam_page != XCB_NONE)
++    {
++        const uint32_t size[] = {uint32_t(width), uint32_t(height)};
++        xcb_configure_window(conn, steam_page, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, size);
++        xcb_flush(conn);
++    }
++}
++
++// the page follows its window late, and the part it has not reached is black
++bool wf::xw::xwayland_toplevel_t::new_part_painted()
++{
++    const auto size  = get_buffer_size();
++    const int wider  = size.width - shown_size.width;
++    const int taller = size.height - shown_size.height;
++    if (!shown_lit || ((wider <= 0) && (taller <= 0)))
++    {
++        return true;
++    }
++
++    // the corner is in the new part whichever way the window grows, and the block must not reach the old one
++    return wider > 0 ? corner_lit(std::min(wider, 16), 16) : corner_lit(16, std::min(taller, 16));
++}
++
+ void wf::xw::xwayland_toplevel_t::reconfigure_xwayland_surface(bool position_only)
+ {
+     if (!xw)
+@@ -207,6 +313,9 @@ void wf::xw::xwayland_toplevel_t::reconfigure_xwayland_surface(bool position_onl
+ 
+ void wf::xw::xwayland_toplevel_t::apply()
+ {
++    look_again.disconnect();
++    ran_out = waiting_for_page ? ran_out + 1 : 0;
++    waiting_for_page = false;
+     xwayland_toplevel_applied_state_signal event_applied;
+     event_applied.old_state = current();
+ 
+@@ -261,22 +370,7 @@ void wf::xw::xwayland_toplevel_t::handle_surface_commit()
+     const bool is_committed = wf::get_core().tx_manager->is_object_committed(shared_from_this());
+     if (is_committed)
+     {
+-        const wf::dimensionsf_t configure_size =
+-            shrink_dimensions_by_margins(wf::fdimensions(_committed.geometry), _committed.margins);
+-
+-        if (get_current_xw_size() != wf::dimensions_t{(int)configure_size.width, (int)configure_size.height})
+-        {
+-            // Desired state not reached => wait for the desired state to be reached. In the meantime, send a
+-            // frame done so that the client can redraw faster.
+-            main_surface->send_frame_done(true);
+-            return;
+-        }
+-
+-        const wf::dimensionsf_t real_size = expand_dimensions_by_margins(
+-            wf::dimensionsf_t{get_current_xw_size()}, _committed.margins);
+-
+-        adjust_geometry_for_gravity(_committed, real_size);
+-        emit_ready();
++        finish_if_reached();
+         return;
+     }
+ 
+@@ -302,6 +396,65 @@ void wf::xw::xwayland_toplevel_t::handle_surface_commit()
+     wf::get_core().tx_manager->schedule_transaction(std::move(tx));
+ }
+ 
++void wf::xw::xwayland_toplevel_t::finish_if_reached()
++{
++    const wf::dimensionsf_t configure_size =
++        shrink_dimensions_by_margins(wf::fdimensions(_committed.geometry), _committed.margins);
++
++    if (get_current_xw_size() != wf::dimensions_t{(int)configure_size.width, (int)configure_size.height})
++    {
++        // Desired state not reached => wait for the desired state to be reached. In the meantime, send a
++        // frame done so that the client can redraw faster.
++        main_surface->send_frame_done(true);
++        return;
++    }
++
++    waiting_for_page = has_steam_page() && !new_part_painted();
++    if (waiting_for_page)
++    {
++        main_surface->send_frame_done(true);
++        // the card may still be drawing what was just committed
++        look_again.set_timeout(6, [this] () { return keep_waiting(); });
++        return;
++    }
++
++    finish_resize();
++}
++
++bool wf::xw::xwayland_toplevel_t::keep_waiting()
++{
++    if (!main_surface || !main_surface->get_surface() ||
++        !wf::get_core().tx_manager->is_object_committed(shared_from_this()))
++    {
++        return false;
++    }
++
++    if (new_part_painted())
++    {
++        waiting_for_page = false;
++        finish_resize();
++        return false;
++    }
++
++    // Steam's own late resize may have put the page back to an older size
++    if ((++looks % 3 == 0) && xw)
++    {
++        resize_steam_page(xw->width, xw->height);
++    }
++
++    return true;
++}
++
++void wf::xw::xwayland_toplevel_t::finish_resize()
++{
++    look_again.disconnect();
++    const wf::dimensionsf_t real_size = expand_dimensions_by_margins(
++        wf::dimensionsf_t{get_current_xw_size()}, _committed.margins);
++
++    adjust_geometry_for_gravity(_committed, real_size);
++    emit_ready();
++}
++
+ wf::geometry_t wf::xw::xwayland_toplevel_t::calculate_base_geometry()
+ {
+     auto geometry = current().geometry;
+diff --git a/src/view/xwayland/xwayland-toplevel.hpp b/src/view/xwayland/xwayland-toplevel.hpp
+index 3f027b2..25cf992 100644
+--- a/src/view/xwayland/xwayland-toplevel.hpp
++++ b/src/view/xwayland/xwayland-toplevel.hpp
+@@ -58,6 +58,26 @@ class xwayland_toplevel_t : public wf::toplevel_t, public std::enable_shared_fro
+     wf::pointf_t output_offset = {0, 0};
+     void handle_surface_commit();
+ 
++    /** Steam draws its page in a window put inside its own. */
++    bool has_steam_page();
++    void resize_steam_page(int width, int height);
++    xcb_window_t steam_page  = XCB_NONE;
++    uint32_t steam_page_used = 0;
++
++    wf::dimensions_t get_buffer_size();
++    /** Whether the bottom right corner of the client's picture holds anything but black. */
++    bool corner_lit(int width, int height);
++    bool new_part_painted();
++    bool keep_waiting();
++    void finish_if_reached();
++    void finish_resize();
++    wf::dimensions_t shown_size = {0, 0};
++    bool shown_lit = false;
++    bool waiting_for_page = false;
++    int ran_out = 0;
++    int looks   = 0;
++    wf::wl_timer<true> look_again;
++
+     void reconfigure_xwayland_surface(bool position_only = false);
+     void emit_ready();
+     bool pending_ready = false;
